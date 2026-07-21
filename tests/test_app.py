@@ -284,6 +284,19 @@ def test_match_score_word_prefix_and_username():
     assert match_score("dupre", heloise) is not None
 
 
+async def test_ctrl_k_works_from_the_composer():
+    from tgtui.screens.chat import Composer
+    from tgtui.screens.search import ChatSearchScreen
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        assert isinstance(app.focused, Composer)
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        assert isinstance(app.screen, ChatSearchScreen)
+
+
 async def test_ctrl_k_search_jumps_to_chat():
     from tgtui.screens.chat import Composer
 

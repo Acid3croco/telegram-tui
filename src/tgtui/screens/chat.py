@@ -72,7 +72,9 @@ class Composer(Input):
 class ChatScreen(Screen):
     BINDINGS = [
         Binding("escape", "focus_chats", "Chat list"),
-        Binding("ctrl+k", "search", "Search"),
+        # priority=True: the composer's Input binds ctrl+k natively
+        # (delete-to-end-of-line) and would otherwise swallow it.
+        Binding("ctrl+k", "search", "Search", priority=True),
         Binding("r", "refresh", "Refresh"),
         # Input doesn't consume PgUp/PgDn, so these work while typing.
         Binding("pageup", "scroll_messages(-1)", "Scroll msgs", show=False),

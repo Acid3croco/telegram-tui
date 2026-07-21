@@ -1,3 +1,3 @@
 """tgtui — a keyboard-driven Telegram client for the terminal."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
