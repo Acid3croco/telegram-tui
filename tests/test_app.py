@@ -184,6 +184,24 @@ async def test_left_with_text_stays_in_composer():
         assert app.focused.value == "hi"
 
 
+async def test_home_end_in_empty_composer_scroll_chat():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("home")
+        await pilot.pause()
+        assert isinstance(app.focused, Composer)  # focus never leaves
+        await pilot.press("end")
+        await pilot.pause()
+        assert isinstance(app.focused, Composer)
+        # With text present, home/end edit instead of scrolling.
+        await pilot.press("h", "i", "home")
+        await pilot.pause()
+        assert app.focused.cursor_position == 0
+
+
 async def test_pgup_pgdn_scroll_without_stealing_focus():
     from tgtui.screens.chat import Composer
 

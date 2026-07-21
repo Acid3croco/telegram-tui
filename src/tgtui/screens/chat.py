@@ -54,17 +54,26 @@ class MessagePane(VerticalScroll):
 
 
 class Composer(Input):
-    """The message input. Left arrow in an empty composer returns focus to
-    the chat list — a cursor can't move left through no text anyway."""
+    """The message input. When empty, navigation keys act on the chat
+    instead of the (nonexistent) text: Left returns to the chat list,
+    Home/End jump to the top/bottom of the conversation."""
 
     class FocusSidebar(Message):
         pass
 
+    class ScrollRequest(Message):
+        def __init__(self, to_end: bool) -> None:
+            super().__init__()
+            self.to_end = to_end
+
     async def _on_key(self, event: events.Key) -> None:
-        if event.key == "left" and not self.value:
+        if not self.value and event.key in ("left", "home", "end"):
             event.stop()
             event.prevent_default()
-            self.post_message(self.FocusSidebar())
+            if event.key == "left":
+                self.post_message(self.FocusSidebar())
+            else:
+                self.post_message(self.ScrollRequest(to_end=event.key == "end"))
             return
         await super()._on_key(event)
 
@@ -552,6 +561,15 @@ class ChatScreen(Screen):
 
     def on_composer_focus_sidebar(self, event: Composer.FocusSidebar) -> None:
         self.action_focus_chats()
+
+    def on_composer_scroll_request(self, event: Composer.ScrollRequest) -> None:
+        container = self.query_one("#messages", VerticalScroll)
+        if event.to_end:
+            container.scroll_end(animate=False)
+        else:
+            # scroll_home lands at y=0, which also triggers NearTop and
+            # backfills older history — Home keeps digging into the past.
+            container.scroll_home(animate=False)
 
     def action_scroll_messages(self, direction: int) -> None:
         container = self.query_one("#messages", VerticalScroll)
