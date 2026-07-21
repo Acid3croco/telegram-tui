@@ -62,6 +62,24 @@
     padding: 0 1;
 }
 
+/* Chats with unread messages: bold text plus a light red wash. */
+#chats ChatRow.-unread {
+    background: $error 15%;
+}
+
+#new-msg-pill {
+    height: 1;
+    width: 100%;
+    text-align: center;
+    text-style: bold;
+    color: $text;
+    background: $primary 30%;
+}
+
+#new-msg-pill.hidden {
+    display: none;
+}
+
 #content {
     width: 1fr;
 }

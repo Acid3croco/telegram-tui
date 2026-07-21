@@ -41,16 +41,25 @@ class ChatList(ListView):
 
 
 class MessagePane(VerticalScroll):
-    """Message scroller that announces when the user reaches the top,
-    so older history can be backfilled."""
+    """Message scroller that announces when the user reaches the top
+    (backfill older history) or the bottom (hide the new-message pill)."""
 
     class NearTop(Message):
         pass
+
+    class AtBottom(Message):
+        pass
+
+    @property
+    def at_bottom(self) -> bool:
+        return self.scroll_y >= self.max_scroll_y - 1
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if new_value < 3 and new_value < old_value:
             self.post_message(self.NearTop())
+        if new_value > old_value and self.at_bottom:
+            self.post_message(self.AtBottom())
 
 
 class Composer(Input):
@@ -118,6 +127,7 @@ class ChatScreen(Screen):
         self.chats: list[ChatItem] = []
         self.current_chat_id: int | None = None
         self._row_labels: dict[int, Label] = {}
+        self._rows: dict[int, ChatRow] = {}
         self._msg_widgets: dict[int, Static] = {}
         self._msg_items: dict[int, MessageItem] = {}
         self._reloading_dialogs = False
@@ -138,6 +148,7 @@ class ChatScreen(Screen):
             with Vertical(id="content"):
                 yield MessagePane(id="messages")
                 yield Static("", id="activity")
+                yield Static("↓ new messages ↓", id="new-msg-pill", classes="hidden")
                 yield Composer(
                     placeholder="Type a message — Enter to send, Esc for chat list",
                     id="composer",
@@ -182,6 +193,7 @@ class ChatScreen(Screen):
             self.chats = fetched
             await chat_list.clear()
             self._row_labels.clear()
+            self._rows.clear()
             for chat in list(self.chats):
                 await self._append_row(chat_list, chat)
             # Chats that arrived via live events while the rebuild yielded to
@@ -195,8 +207,11 @@ class ChatScreen(Screen):
 
     async def _append_row(self, chat_list: ChatList, chat: ChatItem) -> None:
         label = Label(self._chat_label(chat))
+        row = ChatRow(label, chat.id)
+        row.set_class(chat.unread > 0, "-unread")
         self._row_labels[chat.id] = label
-        await chat_list.append(ChatRow(label, chat.id))
+        self._rows[chat.id] = row
+        await chat_list.append(row)
 
     def _restore_cursor(self, chat_list: ChatList) -> None:
         if not self.chats:
@@ -224,8 +239,9 @@ class ChatScreen(Screen):
             text.append("\n")
             text.append(typing[0][:SIDEBAR_PREVIEW_LEN], style="italic cyan")
         elif chat.last_message:
+            preview_style = "bold" if chat.unread else "dim"
             text.append("\n")
-            text.append(chat.last_message[:SIDEBAR_PREVIEW_LEN], style="dim")
+            text.append(chat.last_message[:SIDEBAR_PREVIEW_LEN], style=preview_style)
         text.truncate(200)
         return text
 
@@ -233,6 +249,9 @@ class ChatScreen(Screen):
         label = self._row_labels.get(chat.id)
         if label is not None:
             label.update(self._chat_label(chat))
+        row = self._rows.get(chat.id)
+        if row is not None:
+            row.set_class(chat.unread > 0, "-unread")
 
     def _find_chat(self, chat_id: int) -> ChatItem | None:
         for chat in self.chats:
@@ -262,6 +281,7 @@ class ChatScreen(Screen):
         self._msg_widgets.clear()
         self._msg_items.clear()
         self._boundary = None
+        self._set_pill(False)
         self._loading_chat_id = chat_id
         self._live_buffer = []
         try:
@@ -294,6 +314,12 @@ class ChatScreen(Screen):
             chat.unread = 0
             self._refresh_row(chat)
         self.run_worker(self.app.service.mark_read(chat_id), group="read")
+
+    def _set_pill(self, visible: bool) -> None:
+        self.query_one("#new-msg-pill", Static).set_class(not visible, "hidden")
+
+    def on_message_pane_at_bottom(self, event: MessagePane.AtBottom) -> None:
+        self._set_pill(False)
 
     def on_message_pane_near_top(self, event: MessagePane.NearTop) -> None:
         self.run_worker(self._load_older(), exclusive=True, group="backfill")
@@ -415,8 +441,14 @@ class ChatScreen(Screen):
             if self._loading_chat_id == item.chat_id:
                 self._live_buffer.append(item)
                 return
+            pane = self.query_one("#messages", MessagePane)
+            was_at_bottom = pane.at_bottom
             self._append_message(item)
-            self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
+            if was_at_bottom or item.out:
+                pane.scroll_end(animate=False)
+            else:
+                # Reading older messages — don't yank the view down.
+                self._set_pill(True)
             if not item.out:
                 self.run_worker(self.app.service.mark_read(item.chat_id), group="read")
 
