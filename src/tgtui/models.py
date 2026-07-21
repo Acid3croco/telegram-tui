@@ -18,6 +18,18 @@ class ChatItem:
 
 
 @dataclass
+class PeerStatus:
+    """Presence of a private-chat peer, Telegram-style.
+
+    kind: "online" | "offline" | "recently" | "within_week" | "within_month"
+          | "hidden" | "bot"
+    """
+
+    kind: str
+    when: datetime | None = None  # "offline" only: the last-seen moment
+
+
+@dataclass
 class MessageItem:
     id: int
     chat_id: int

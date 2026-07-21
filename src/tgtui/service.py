@@ -19,7 +19,7 @@ from telethon import TelegramClient, events, utils
 from telethon.tl import types as tl
 
 from . import __version__
-from .models import ChatItem, MessageItem
+from .models import ChatItem, MessageItem, PeerStatus
 from .paths import secure_session_file, session_file
 
 # Short flood-waits are slept through transparently by Telethon; anything
@@ -52,11 +52,15 @@ class TelegramService:
         self._sender_names: dict[int, str] = {}
         # Per-chat max outgoing message id the peer has read (✓✓ threshold).
         self._read_outbox: dict[int, int] = {}
+        # Last known presence per private chat, fed by dialog fetches and
+        # UpdateUserStatus — never resolved over the network per event.
+        self._statuses: dict[int, PeerStatus] = {}
         self.on_message: Callable[[MessageItem], None] | None = None
         self.on_edit: Callable[[MessageItem], None] | None = None
         self.on_read: Callable[[int, int], None] | None = None  # chat_id, max_id
         # chat_id, sender name ("" if unknown), action text (None = cancelled)
         self.on_typing: Callable[[int, str, str | None], None] | None = None
+        self.on_status: Callable[[int, PeerStatus], None] | None = None
 
     @property
     def connected(self) -> bool:
@@ -181,6 +185,8 @@ class TelegramService:
             self._read_outbox[dialog.id] = dialog.dialog.read_outbox_max_id or 0
             if dialog.id > 0:  # private chat: the peer's name is the title
                 self._sender_names.setdefault(dialog.id, title)
+                if isinstance(dialog.entity, tl.User):
+                    self._statuses[dialog.id] = self._peer_status(dialog.entity)
             chats.append(
                 ChatItem(
                     id=dialog.id,
@@ -214,6 +220,7 @@ class TelegramService:
             name = utils.get_display_name(user) or (user.username or "Unknown")
             self._sender_names[user.id] = name
             self._chat_names[user.id] = name
+            self._statuses[user.id] = self._peer_status(user)
             items.append(ChatItem(id=user.id, title=name, username=user.username or ""))
         for chat in result.chats:
             marked = utils.get_peer_id(chat)
@@ -251,7 +258,45 @@ class TelegramService:
         except Exception:
             pass  # read receipts are cosmetic; never let them break the UI
 
+    async def fetch_status(self, chat_id: int) -> PeerStatus | None:
+        """Fresh presence for a private chat (a GetUsers RPC under the hood).
+
+        Only called when the user opens a chat — never from the event path.
+        Falls back to the cached status on failure; None for groups/channels.
+        """
+        if chat_id <= 0:
+            return None
+        try:
+            user = await asyncio.wait_for(
+                self.client.get_entity(chat_id), timeout=RPC_TIMEOUT
+            )
+        except Exception:
+            log.debug("status fetch failed for %s", chat_id, exc_info=True)
+            return self._statuses.get(chat_id)
+        if not isinstance(user, tl.User):
+            return None
+        status = self._peer_status(user)
+        self._statuses[chat_id] = status
+        return status
+
     # -- Internals -----------------------------------------------------------
+
+    def _peer_status(self, user: tl.User) -> PeerStatus:
+        return PeerStatus("bot") if user.bot else self._to_status(user.status)
+
+    @staticmethod
+    def _to_status(status) -> PeerStatus:
+        if isinstance(status, tl.UserStatusOnline):
+            return PeerStatus("online")
+        if isinstance(status, tl.UserStatusOffline):
+            return PeerStatus("offline", when=status.was_online)
+        if isinstance(status, tl.UserStatusRecently):
+            return PeerStatus("recently")
+        if isinstance(status, tl.UserStatusLastWeek):
+            return PeerStatus("within_week")
+        if isinstance(status, tl.UserStatusLastMonth):
+            return PeerStatus("within_month")
+        return PeerStatus("hidden")  # UserStatusEmpty or privacy-hidden
 
     async def _to_item(self, message, allow_fetch: bool = False) -> MessageItem:
         """Convert a Telethon message to a plain model.
@@ -349,6 +394,12 @@ class TelegramService:
 
         Nothing here may touch the network — cache lookups only.
         """
+        if isinstance(update, tl.UpdateUserStatus):
+            status = self._to_status(update.status)
+            self._statuses[update.user_id] = status
+            if self.on_status is not None:
+                self.on_status(update.user_id, status)
+            return
         if isinstance(update, tl.UpdateReadHistoryOutbox):
             chat_id = utils.get_peer_id(update.peer)
         elif isinstance(update, tl.UpdateReadChannelOutbox):
