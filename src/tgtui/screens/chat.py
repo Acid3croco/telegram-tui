@@ -59,6 +59,7 @@ class Composer(Input):
 class ChatScreen(Screen):
     BINDINGS = [
         Binding("escape", "focus_chats", "Chat list"),
+        Binding("ctrl+k", "search", "Search"),
         Binding("r", "refresh", "Refresh"),
         # Input doesn't consume PgUp/PgDn, so these work while typing.
         Binding("pageup", "scroll_messages(-1)", "Scroll msgs", show=False),
@@ -101,6 +102,8 @@ class ChatScreen(Screen):
         # Transient typing/recording hints: chat_id -> (display text, timer).
         # Telegram actions are valid for ~6s unless renewed or cancelled.
         self._typing: dict[int, tuple[str, object]] = {}
+        # Id of the newest outgoing message the peer has seen (✓✓ position).
+        self._boundary: int | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -232,6 +235,7 @@ class ChatScreen(Screen):
         await container.remove_children()
         self._msg_widgets.clear()
         self._msg_items.clear()
+        self._boundary = None
         self._loading_chat_id = chat_id
         self._live_buffer = []
         try:
@@ -257,6 +261,7 @@ class ChatScreen(Screen):
         for item in sorted(self._live_buffer, key=lambda m: m.id):
             self._append_message(item)
         self._live_buffer = []
+        self._update_read_marks()
         container.scroll_end(animate=False)
         chat = self._find_chat(chat_id)
         if chat is not None and chat.unread:
@@ -266,15 +271,19 @@ class ChatScreen(Screen):
 
     # -- Messages ------------------------------------------------------------
 
-    def _render_message(self, item: MessageItem) -> Text:
+    def _render_message(self, item: MessageItem, boundary: int | None = None) -> Text:
         when = item.date.astimezone().strftime("%H:%M") if item.date else ""
         style = "bold green" if item.out else "bold cyan"
         # Message bodies are appended as plain Text: a chat message containing
         # [bold] or ANSI escapes must never become terminal formatting.
         text = Text.assemble((item.sender, style), (f"  {when}", "dim"))
         if item.out:
-            # ✓ = sent, ✓✓ = seen (Telegram exposes no "delivered" state).
-            text.append("  ✓✓" if item.read else "  ✓", style="dim green")
+            # ✓ = sent; ✓✓ only on the LAST seen message — seeing message N
+            # implies everything before it was seen, so older marks are noise.
+            if item.id == boundary:
+                text.append("  ✓✓", style="dim green")
+            elif not item.read:
+                text.append("  ✓", style="dim green")
         if item.edited:
             text.append("  (edited)", style="dim italic")
         text.append("\n")
@@ -285,7 +294,7 @@ class ChatScreen(Screen):
         if item.id in self._msg_widgets:
             return
         widget = Static(
-            self._render_message(item),
+            self._render_message(item, self._boundary),
             classes="msg out" if item.out else "msg",
         )
         self._msg_widgets[item.id] = widget
@@ -336,10 +345,22 @@ class ChatScreen(Screen):
     def on_chat_screen_read_mark(self, event: ReadMark) -> None:
         if event.chat_id != self.current_chat_id:
             return
+        changed = False
         for msg_id, item in self._msg_items.items():
             if item.out and not item.read and msg_id <= event.max_id:
                 item.read = True
-                self._msg_widgets[msg_id].update(self._render_message(item))
+                changed = True
+        if changed:
+            self._update_read_marks()
+
+    def _update_read_marks(self) -> None:
+        read_ids = [i for i, it in self._msg_items.items() if it.out and it.read]
+        self._boundary = max(read_ids) if read_ids else None
+        for msg_id, item in self._msg_items.items():
+            if item.out:
+                self._msg_widgets[msg_id].update(
+                    self._render_message(item, self._boundary)
+                )
 
     def on_chat_screen_typing(self, event: Typing) -> None:
         old = self._typing.pop(event.chat_id, None)
@@ -436,6 +457,27 @@ class ChatScreen(Screen):
 
     def action_focus_chats(self) -> None:
         self.query_one("#chats", ChatList).focus()
+
+    def action_search(self) -> None:
+        from .search import ChatSearchScreen
+
+        def handle(chat: ChatItem | None) -> None:
+            if chat is not None:
+                self._open_search_result(chat)
+
+        self.app.push_screen(ChatSearchScreen(list(self.chats)), handle)
+
+    def _open_search_result(self, chat: ChatItem) -> None:
+        existing = self._find_chat(chat.id)
+        if existing is None:
+            # A contact or public chat not in the sidebar yet — add a row.
+            self.chats.append(chat)
+            self.run_worker(
+                self._append_row(self.query_one("#chats", ChatList), chat),
+                group="rows",
+            )
+            existing = chat
+        self._open_chat(existing)
 
     def on_composer_focus_sidebar(self, event: Composer.FocusSidebar) -> None:
         self.action_focus_chats()

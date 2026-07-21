@@ -95,9 +95,16 @@ class FakeService:
         from tgtui.models import ChatItem
 
         return [
-            ChatItem(id=1, title="Alice", last_message="hi"),
+            ChatItem(id=1, title="Alice", last_message="hi", username="wonder_alice"),
             ChatItem(id=2, title="Bob"),
         ]
+
+    async def search_contacts(self, query, limit=15):
+        from tgtui.models import ChatItem
+
+        if "carol" in query.lower():
+            return [ChatItem(id=3, title="Carol", username="carol_x")]
+        return []
 
     async def fetch_history(self, chat_id, limit=50):
         from tgtui.models import MessageItem
@@ -229,6 +236,54 @@ async def test_typing_hint_shows_and_clears_on_message():
         screen.post_message(ChatScreen.Incoming(incoming))
         await pilot.pause()
         assert str(screen.query_one("#activity", Static).render()) == ""
+
+
+def test_match_score_word_prefix_and_username():
+    from tgtui.models import ChatItem
+    from tgtui.screens.search import match_score
+
+    john = ChatItem(id=1, title="John Doe", username="johnny")
+    assert match_score("", john) == 0  # empty query = recents view
+    assert match_score("john d", john) is not None
+    assert match_score("jo do", john) is not None  # word-prefix like Telegram
+    assert match_score("doe", john) is not None
+    assert match_score("@john", john) is not None
+    assert match_score("@nope", john) is None
+    assert match_score("zzz", john) is None
+    heloise = ChatItem(id=2, title="Héloïse Dupré")
+    assert match_score("helo", heloise) is not None  # accent folding
+    assert match_score("dupre", heloise) is not None
+
+
+async def test_ctrl_k_search_jumps_to_chat():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        for ch in "bob":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen.current_chat_id == 2
+        assert isinstance(app.focused, Composer)
+
+
+async def test_ctrl_k_server_result_opens_new_chat():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        for ch in "carol":
+            await pilot.press(ch)
+        await pilot.pause(0.6)  # let the debounced server search land
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen.current_chat_id == 3
+        assert any(c.id == 3 for c in app.screen.chats)
 
 
 def test_config_roundtrip(tmp_path, monkeypatch):

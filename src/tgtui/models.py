@@ -14,6 +14,7 @@ class ChatItem:
     last_message: str = ""
     last_message_id: int = 0
     pinned: bool = False
+    username: str = ""  # public @username, without the @
 
 
 @dataclass

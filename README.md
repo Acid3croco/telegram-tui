@@ -53,6 +53,7 @@ tgtui
 | `←` | empty composer | back to the chat list |
 | `→` | chat list | open the selected chat |
 | `PgUp`/`PgDn` | in a chat | scroll messages (focus stays in the composer) |
+| `Ctrl+K` | anywhere | search palette: jump to any chat, contact or @username |
 | `Tab` | anywhere | cycle focus |
 | `r` | chat list focused | refresh chats + messages |
 | `Ctrl+Q` | anywhere | quit |

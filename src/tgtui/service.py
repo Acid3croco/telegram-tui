@@ -189,9 +189,46 @@ class TelegramService:
                     last_message=preview.replace("\n", " "),
                     last_message_id=message.id if message else 0,
                     pinned=bool(dialog.pinned),
+                    username=getattr(dialog.entity, "username", "") or "",
                 )
             )
         return chats
+
+    async def search_contacts(self, query: str, limit: int = 15) -> list[ChatItem]:
+        """Server-side search over contacts and public chats/usernames."""
+        from telethon.tl.functions.contacts import SearchRequest
+
+        try:
+            result = await asyncio.wait_for(
+                self.client(SearchRequest(q=query, limit=limit)), timeout=10
+            )
+        except Exception:
+            log.warning("contact search failed", exc_info=True)
+            return []
+        items: list[ChatItem] = []
+        for user in result.users:
+            if getattr(user, "deleted", False) or getattr(user, "bot", False):
+                pass  # keep bots and hide deleted accounts below
+            if getattr(user, "deleted", False):
+                continue
+            name = utils.get_display_name(user) or (user.username or "Unknown")
+            self._sender_names[user.id] = name
+            self._chat_names[user.id] = name
+            items.append(
+                ChatItem(id=user.id, title=name, username=user.username or "")
+            )
+        for chat in result.chats:
+            marked = utils.get_peer_id(chat)
+            title = getattr(chat, "title", "") or "Unnamed chat"
+            self._chat_names[marked] = title
+            items.append(
+                ChatItem(
+                    id=marked,
+                    title=title,
+                    username=getattr(chat, "username", "") or "",
+                )
+            )
+        return items
 
     async def fetch_history(self, chat_id: int, limit: int = 50) -> list[MessageItem]:
         messages: list[MessageItem] = []
