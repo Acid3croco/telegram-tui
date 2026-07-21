@@ -40,6 +40,19 @@ class ChatList(ListView):
     ]
 
 
+class MessagePane(VerticalScroll):
+    """Message scroller that announces when the user reaches the top,
+    so older history can be backfilled."""
+
+    class NearTop(Message):
+        pass
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if new_value < 3 and new_value < old_value:
+            self.post_message(self.NearTop())
+
+
 class Composer(Input):
     """The message input. Left arrow in an empty composer returns focus to
     the chat list — a cursor can't move left through no text anyway."""
@@ -104,13 +117,15 @@ class ChatScreen(Screen):
         self._typing: dict[int, tuple[str, object]] = {}
         # Id of the newest outgoing message the peer has seen (✓✓ position).
         self._boundary: int | None = None
+        self._backfilling = False
+        self._history_exhausted: set[int] = set()  # chats with no older msgs
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal(id="main"):
             yield ChatList(id="chats")
             with Vertical(id="content"):
-                yield VerticalScroll(id="messages")
+                yield MessagePane(id="messages")
                 yield Static("", id="activity")
                 yield Composer(
                     placeholder="Type a message — Enter to send, Esc for chat list",
@@ -268,6 +283,60 @@ class ChatScreen(Screen):
             chat.unread = 0
             self._refresh_row(chat)
         self.run_worker(self.app.service.mark_read(chat_id), group="read")
+
+    def on_message_pane_near_top(self, event: MessagePane.NearTop) -> None:
+        self.run_worker(self._load_older(), exclusive=True, group="backfill")
+
+    async def _load_older(self) -> None:
+        chat_id = self.current_chat_id
+        if (
+            self._backfilling
+            or chat_id is None
+            or chat_id in self._history_exhausted
+            or self._loading_chat_id is not None
+            or not self._msg_items
+        ):
+            return
+        self._backfilling = True
+        try:
+            oldest = min(self._msg_items)
+            older = await self.app.service.fetch_history(chat_id, offset_id=oldest)
+            if chat_id != self.current_chat_id:
+                return
+            if not older:
+                self._history_exhausted.add(chat_id)
+                return
+            container = self.query_one("#messages", VerticalScroll)
+            widgets = []
+            for item in older:
+                if item.id in self._msg_widgets:
+                    continue
+                widget = Static(
+                    self._render_message(item, self._boundary),
+                    classes="msg out" if item.out else "msg",
+                )
+                self._msg_widgets[item.id] = widget
+                self._msg_items[item.id] = item
+                widgets.append(widget)
+            if widgets:
+                await container.mount(*widgets, before=0)
+                # Keep the previously-oldest message in view so the reader
+                # doesn't lose their place when content grows above.
+                anchor = self._msg_widgets.get(oldest)
+                if anchor is not None:
+                    container.scroll_to_widget(anchor, top=True, animate=False)
+        except FloodWaitError as exc:
+            self.notify(
+                f"Telegram rate limit — retry in {exc.seconds}s.", severity="warning"
+            )
+        except Exception as exc:
+            self.notify(
+                f"Could not load older messages: {exc}",
+                severity="error",
+                markup=False,
+            )
+        finally:
+            self._backfilling = False
 
     # -- Messages ------------------------------------------------------------
 
@@ -487,6 +556,10 @@ class ChatScreen(Screen):
         # 90% of a page, so the old top edge stays visible as the new bottom
         # (or vice versa) and the reader keeps their bearings.
         step = max(1, round(container.container_size.height * 0.9))
+        if direction < 0 and container.scroll_y == 0:
+            # Already at the top — PgUp asks for older history instead.
+            self.post_message(MessagePane.NearTop())
+            return
         container.scroll_relative(y=direction * step, animate=False)
 
     def action_refresh(self) -> None:

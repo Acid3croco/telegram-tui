@@ -230,9 +230,15 @@ class TelegramService:
             )
         return items
 
-    async def fetch_history(self, chat_id: int, limit: int = 50) -> list[MessageItem]:
+    async def fetch_history(
+        self, chat_id: int, limit: int = 50, offset_id: int = 0
+    ) -> list[MessageItem]:
+        """Newest `limit` messages, or — with offset_id — the `limit`
+        messages older than that id (for scroll-up backfill)."""
         messages: list[MessageItem] = []
-        async for message in self.client.iter_messages(chat_id, limit=limit):
+        async for message in self.client.iter_messages(
+            chat_id, limit=limit, offset_id=offset_id
+        ):
             messages.append(await self._to_item(message, allow_fetch=True))
         messages.reverse()  # iter_messages yields newest first
         return messages

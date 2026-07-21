@@ -97,5 +97,5 @@ uv run pytest
 
 - Media: preview images (chafa), download files, play voice notes externally
 - Message deletion events, reactions
-- Lazy-loading of older history and of dialogs beyond the first page
+- Lazy-loading of dialogs beyond the first 500
 - Multiple accounts

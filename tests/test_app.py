@@ -106,12 +106,22 @@ class FakeService:
             return [ChatItem(id=3, title="Carol", username="carol_x")]
         return []
 
-    async def fetch_history(self, chat_id, limit=50):
+    async def fetch_history(self, chat_id, limit=50, offset_id=0):
         from tgtui.models import MessageItem
 
-        return [
-            MessageItem(id=1, chat_id=chat_id, sender="Alice", text="hello", date=None)
-        ]
+        if offset_id == 0:
+            return [
+                MessageItem(
+                    id=100, chat_id=chat_id, sender="Alice", text="hello", date=None
+                )
+            ]
+        if offset_id == 100:
+            return [
+                MessageItem(
+                    id=99, chat_id=chat_id, sender="Alice", text="older", date=None
+                )
+            ]
+        return []
 
     async def send(self, chat_id, text):
         from tgtui.models import MessageItem
@@ -196,6 +206,25 @@ async def test_right_in_sidebar_opens_selected_chat():
         await pilot.pause()
         assert isinstance(app.focused, Composer)
         assert app.screen.current_chat_id == 1
+
+
+async def test_scroll_to_top_backfills_older_messages():
+    from tgtui.screens.chat import MessagePane
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        screen = app.screen
+        assert set(screen._msg_items) == {100}
+        screen.post_message(MessagePane.NearTop())
+        await pilot.pause()
+        await pilot.pause()
+        assert set(screen._msg_items) == {99, 100}
+        # A second request finds nothing older and marks the chat exhausted.
+        screen.post_message(MessagePane.NearTop())
+        await pilot.pause()
+        await pilot.pause()
+        assert 1 in screen._history_exhausted
 
 
 async def test_read_marks_upgrade_to_seen():
