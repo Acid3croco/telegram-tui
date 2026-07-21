@@ -30,6 +30,16 @@ class TgTuiApp(App):
         yield Static("Connecting to Telegram…", id="boot")
 
     def on_mount(self) -> None:
+        # Textual installs asyncio's eager task factory (Python 3.12+) when
+        # running on a real terminal driver. Under eager execution Telethon's
+        # sender loops run inline at create_task — before the sender flags
+        # itself connected — so they exit immediately and every RPC hangs
+        # forever ("Connecting to Telegram…" never resolving). Reverting to
+        # the standard (lazy) factory restores the ordering Telethon assumes;
+        # eager tasks are only a Textual performance optimization.
+        import asyncio
+
+        asyncio.get_running_loop().set_task_factory(None)
         self.run_worker(self._startup(), exclusive=True)
 
     async def _startup(self) -> None:
