@@ -8,6 +8,8 @@ from list indices, so concurrent updates can't open the wrong chat.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 from rich.text import Text
 from telethon.errors import FloodWaitError, SlowModeWaitError
 from textual import events
@@ -18,9 +20,44 @@ from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
-from ..models import ChatItem, MessageItem
+from ..models import ChatItem, MessageItem, PeerStatus
 
 SIDEBAR_PREVIEW_LEN = 34
+
+
+def _relative_time(when: datetime) -> str:
+    when = when.astimezone()
+    now = datetime.now(when.tzinfo)
+    delta = now - when
+    if delta < timedelta(minutes=1):
+        return "just now"
+    if delta < timedelta(hours=1):
+        minutes = int(delta.total_seconds() // 60)
+        return f"{minutes} minute{'s' if minutes > 1 else ''} ago"
+    if when.date() == now.date():
+        return f"today at {when:%H:%M}"
+    if when.date() == now.date() - timedelta(days=1):
+        return f"yesterday at {when:%H:%M}"
+    return f"on {when:%d.%m.%Y}"
+
+
+def status_text(status: PeerStatus | None) -> str:
+    """Telegram-style presence line for the chat header."""
+    if status is None:
+        return ""
+    if status.kind == "online":
+        return "online"
+    if status.kind == "bot":
+        return "bot"
+    if status.kind == "recently":
+        return "last seen recently"
+    if status.kind == "within_week":
+        return "last seen within a week"
+    if status.kind == "within_month":
+        return "last seen within a month"
+    if status.kind == "offline" and status.when is not None:
+        return f"last seen {_relative_time(status.when)}"
+    return "last seen a long time ago"
 
 
 class ChatRow(ListItem):
@@ -122,6 +159,12 @@ class ChatScreen(Screen):
             self.name = name
             self.action = action  # None means the action was cancelled
 
+    class StatusChanged(Message):
+        def __init__(self, chat_id: int, status: PeerStatus) -> None:
+            super().__init__()
+            self.chat_id = chat_id
+            self.status = status
+
     def __init__(self) -> None:
         super().__init__()
         self.chats: list[ChatItem] = []
@@ -135,6 +178,8 @@ class ChatScreen(Screen):
         # Transient typing/recording hints: chat_id -> (display text, timer).
         # Telegram actions are valid for ~6s unless renewed or cancelled.
         self._typing: dict[int, tuple[str, object]] = {}
+        # Last known presence per private chat (header subtitle).
+        self._statuses: dict[int, PeerStatus] = {}
         # Id of the newest outgoing message the peer has seen (✓✓ position).
         self._boundary: int | None = None
         self._backfilling = False
@@ -145,8 +190,8 @@ class ChatScreen(Screen):
         with Horizontal(id="main"):
             yield ChatList(id="chats")
             with Vertical(id="content"):
+                yield Static("", id="chat-header", classes="hidden")
                 yield MessagePane(id="messages")
-                yield Static("", id="activity")
                 yield Static("↓ new messages ↓", id="new-msg-pill", classes="hidden")
                 yield Composer(
                     placeholder="Type a message — Enter to send, Esc for chat list",
@@ -164,6 +209,11 @@ class ChatScreen(Screen):
         service.on_typing = lambda chat_id, name, action: self.post_message(
             self.Typing(chat_id, name, action)
         )
+        service.on_status = lambda chat_id, status: self.post_message(
+            self.StatusChanged(chat_id, status)
+        )
+        # Keep relative "last seen N minutes ago" lines from going stale.
+        self.set_interval(30, self._refresh_header)
         self.run_worker(self._load_all_dialogs(), exclusive=True, group="dialogs")
         self.run_worker(self.app.service.catch_up(), group="catchup")
 
@@ -262,9 +312,18 @@ class ChatScreen(Screen):
             self.query_one("#composer", Input).focus()
             return
         self.current_chat_id = chat.id
-        self._refresh_activity()
+        self._refresh_header()
         self.query_one("#composer", Input).focus()
         self.run_worker(self._load_history(chat.id), exclusive=True, group="history")
+        self.run_worker(self._load_status(chat.id), exclusive=True, group="status")
+
+    async def _load_status(self, chat_id: int) -> None:
+        status = await self.app.service.fetch_status(chat_id)
+        if status is None:
+            return
+        self._statuses[chat_id] = status
+        if chat_id == self.current_chat_id:
+            self._refresh_header()
 
     async def _load_history(self, chat_id: int) -> None:
         container = self.query_one("#messages", VerticalScroll)
@@ -479,7 +538,7 @@ class ChatScreen(Screen):
         if chat is not None:
             self._refresh_row(chat)
         if event.chat_id == self.current_chat_id:
-            self._refresh_activity()
+            self._refresh_header()
 
     def _clear_typing(self, chat_id: int) -> None:
         if self._typing.pop(chat_id, None) is None:
@@ -488,17 +547,36 @@ class ChatScreen(Screen):
         if chat is not None:
             self._refresh_row(chat)
         if chat_id == self.current_chat_id:
-            self._refresh_activity()
+            self._refresh_header()
 
-    def _refresh_activity(self) -> None:
-        typing = (
-            self._typing.get(self.current_chat_id)
-            if self.current_chat_id is not None
-            else None
-        )
-        self.query_one("#activity", Static).update(
-            Text(typing[0], style="italic cyan") if typing else ""
-        )
+    def on_chat_screen_status_changed(self, event: StatusChanged) -> None:
+        self._statuses[event.chat_id] = event.status
+        if event.chat_id == self.current_chat_id:
+            self._refresh_header()
+
+    def _refresh_header(self) -> None:
+        """Chat title + presence subtitle; a live typing hint takes over
+        the subtitle line while it is active, like Telegram Desktop."""
+        header = self.query_one("#chat-header", Static)
+        if self.current_chat_id is None:
+            header.set_class(True, "hidden")
+            return
+        chat = self._find_chat(self.current_chat_id)
+        # Titles and status lines are Telegram-controlled: plain Text only.
+        text = Text(no_wrap=True, overflow="ellipsis")
+        text.append(chat.title if chat is not None else "", style="bold")
+        text.append("\n")
+        typing = self._typing.get(self.current_chat_id)
+        if typing is not None:
+            text.append(typing[0], style="italic cyan")
+        else:
+            status = self._statuses.get(self.current_chat_id)
+            line = status_text(status)
+            if line:
+                style = "cyan" if status.kind == "online" else "dim"
+                text.append(line, style=style)
+        header.set_class(False, "hidden")
+        header.update(text)
 
     def on_chat_screen_edited(self, event: Edited) -> None:
         item = event.item

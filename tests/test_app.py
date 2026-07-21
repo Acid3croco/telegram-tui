@@ -136,6 +136,11 @@ class FakeService:
     async def mark_read(self, chat_id):
         pass
 
+    async def fetch_status(self, chat_id):
+        from tgtui.models import PeerStatus
+
+        return PeerStatus("online") if chat_id == 1 else None
+
 
 def _chat_host():
     from textual.app import App
@@ -282,7 +287,7 @@ async def test_read_marks_upgrade_to_seen():
         assert "✓✓" in str(screen._msg_widgets[50].render())
 
 
-async def test_typing_hint_shows_and_clears_on_message():
+async def test_typing_hint_shows_in_header_and_clears_on_message():
     from textual.widgets import Static
 
     from tgtui.models import MessageItem
@@ -296,13 +301,62 @@ async def test_typing_hint_shows_and_clears_on_message():
             ChatScreen.Typing(chat_id=1, name="Alice", action="typing…")
         )
         await pilot.pause()
-        assert "typing…" in str(screen.query_one("#activity", Static).render())
+        header = screen.query_one("#chat-header", Static)
+        assert "typing…" in str(header.render())
         incoming = MessageItem(
             id=60, chat_id=1, sender="Alice", text="here!", date=None
         )
         screen.post_message(ChatScreen.Incoming(incoming))
         await pilot.pause()
-        assert str(screen.query_one("#activity", Static).render()) == ""
+        # Typing gone; the presence line from FakeService.fetch_status is back.
+        assert "typing…" not in str(header.render())
+        assert "online" in str(header.render())
+
+
+async def test_header_shows_title_and_presence():
+    from textual.widgets import Static
+
+    from tgtui.models import PeerStatus
+    from tgtui.screens.chat import ChatScreen
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        header = app.screen.query_one("#chat-header", Static)
+        assert header.has_class("hidden")  # no chat open yet
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not header.has_class("hidden")
+        rendered = str(header.render())
+        assert "Alice" in rendered
+        assert "online" in rendered  # from FakeService.fetch_status
+        # A live status update flips the subtitle.
+        app.screen.post_message(
+            ChatScreen.StatusChanged(chat_id=1, status=PeerStatus("recently"))
+        )
+        await pilot.pause()
+        assert "last seen recently" in str(header.render())
+
+
+def test_status_text_formats_telegram_style():
+    from datetime import datetime, timedelta, timezone
+
+    from tgtui.models import PeerStatus
+    from tgtui.screens.chat import status_text
+
+    assert status_text(None) == ""
+    assert status_text(PeerStatus("online")) == "online"
+    assert status_text(PeerStatus("bot")) == "bot"
+    assert status_text(PeerStatus("recently")) == "last seen recently"
+    assert status_text(PeerStatus("within_week")) == "last seen within a week"
+    assert status_text(PeerStatus("within_month")) == "last seen within a month"
+    assert status_text(PeerStatus("hidden")) == "last seen a long time ago"
+    now = datetime.now(timezone.utc)
+    assert status_text(PeerStatus("offline", when=now)) == "last seen just now"
+    five_min = status_text(PeerStatus("offline", when=now - timedelta(minutes=5)))
+    assert five_min == "last seen 5 minutes ago"
+    last_year = status_text(PeerStatus("offline", when=now - timedelta(days=400)))
+    assert last_year.startswith("last seen on ")
 
 
 def test_match_score_word_prefix_and_username():

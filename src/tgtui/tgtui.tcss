@@ -79,9 +79,21 @@
     width: 1fr;
 }
 
+/* Title + presence line for the open chat, Telegram-style. */
+#chat-header {
+    height: auto;
+    padding: 0 1;
+    border-bottom: solid $primary 30%;
+}
+
+#chat-header.hidden {
+    display: none;
+}
+
 #messages {
     height: 1fr;
     padding: 0 1;
+    margin-bottom: 1;  /* one-line gap above the pill/composer */
     scrollbar-size-vertical: 1;
 }
 
@@ -118,12 +130,6 @@ ChatSearchScreen {
 }
 
 #search-results > ListItem {
-    padding: 0 1;
-}
-
-/* One-line gap above the composer; doubles as the typing-indicator line. */
-#activity {
-    height: 1;
     padding: 0 1;
 }
 
