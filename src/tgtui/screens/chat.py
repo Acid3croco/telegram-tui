@@ -34,6 +34,9 @@ class ChatList(ListView):
     BINDINGS = [
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
+        # Right arrow opens the highlighted chat — mirror of the composer's
+        # left-arrow-back-to-sidebar.
+        Binding("right", "select_cursor", "Open chat", show=False),
     ]
 
 
@@ -215,6 +218,10 @@ class ChatScreen(Screen):
             self._open_chat(chat)
 
     def _open_chat(self, chat: ChatItem) -> None:
+        if chat.id == self.current_chat_id:
+            # Already open — just hand focus back to the composer.
+            self.query_one("#composer", Input).focus()
+            return
         self.current_chat_id = chat.id
         self._refresh_activity()
         self.query_one("#composer", Input).focus()

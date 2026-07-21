@@ -179,6 +179,18 @@ async def test_pgup_pgdn_scroll_without_stealing_focus():
         assert isinstance(app.focused, Composer)
 
 
+async def test_right_in_sidebar_opens_selected_chat():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("right")
+        await pilot.pause()
+        assert isinstance(app.focused, Composer)
+        assert app.screen.current_chat_id == 1
+
+
 async def test_read_marks_upgrade_to_seen():
     from tgtui.models import MessageItem
     from tgtui.screens.chat import ChatScreen
