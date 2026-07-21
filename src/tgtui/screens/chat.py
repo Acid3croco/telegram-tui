@@ -127,7 +127,6 @@ class ChatScreen(Screen):
         self.chats: list[ChatItem] = []
         self.current_chat_id: int | None = None
         self._row_labels: dict[int, Label] = {}
-        self._rows: dict[int, ChatRow] = {}
         self._msg_widgets: dict[int, Static] = {}
         self._msg_items: dict[int, MessageItem] = {}
         self._reloading_dialogs = False
@@ -193,7 +192,6 @@ class ChatScreen(Screen):
             self.chats = fetched
             await chat_list.clear()
             self._row_labels.clear()
-            self._rows.clear()
             for chat in list(self.chats):
                 await self._append_row(chat_list, chat)
             # Chats that arrived via live events while the rebuild yielded to
@@ -207,11 +205,8 @@ class ChatScreen(Screen):
 
     async def _append_row(self, chat_list: ChatList, chat: ChatItem) -> None:
         label = Label(self._chat_label(chat))
-        row = ChatRow(label, chat.id)
-        row.set_class(chat.unread > 0, "-unread")
         self._row_labels[chat.id] = label
-        self._rows[chat.id] = row
-        await chat_list.append(row)
+        await chat_list.append(ChatRow(label, chat.id))
 
     def _restore_cursor(self, chat_list: ChatList) -> None:
         if not self.chats:
@@ -248,9 +243,6 @@ class ChatScreen(Screen):
         label = self._row_labels.get(chat.id)
         if label is not None:
             label.update(self._chat_label(chat))
-        row = self._rows.get(chat.id)
-        if row is not None:
-            row.set_class(chat.unread > 0, "-unread")
 
     def _find_chat(self, chat_id: int) -> ChatItem | None:
         for chat in self.chats:

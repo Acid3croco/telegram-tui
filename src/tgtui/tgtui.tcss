@@ -62,11 +62,6 @@
     padding: 0 1;
 }
 
-/* Chats with unread messages: a subtle red wash. */
-#chats ChatRow.-unread {
-    background: $error 8%;
-}
-
 #new-msg-pill {
     height: 1;
     width: 100%;

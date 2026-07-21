@@ -245,26 +245,6 @@ async def test_scroll_to_top_backfills_older_messages():
         assert 1 in screen._history_exhausted
 
 
-async def test_unread_chat_row_gets_red_class():
-    from tgtui.models import MessageItem
-    from tgtui.screens.chat import ChatScreen
-
-    app = _chat_host()
-    async with app.run_test() as pilot:
-        await _open_first_chat(pilot)  # chat 1 is current
-        screen = app.screen
-        assert not screen._rows[2].has_class("-unread")
-        incoming = MessageItem(id=70, chat_id=2, sender="Bob", text="ping", date=None)
-        screen.post_message(ChatScreen.Incoming(incoming))
-        await pilot.pause()
-        assert screen._rows[2].has_class("-unread")
-        # Opening the chat clears the unread state and the class.
-        screen._open_chat(screen._find_chat(2))
-        await pilot.pause()
-        await pilot.pause()
-        assert not screen._rows[2].has_class("-unread")
-
-
 async def test_new_message_pill_toggles():
     from textual.widgets import Static
 
