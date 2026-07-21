@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import logging
+from logging.handlers import RotatingFileHandler
+
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import Static
 
-from .paths import load_config
+from .paths import load_config, log_file
 from .screens.chat import ChatScreen
 from .screens.onboarding import OnboardingScreen
 from .service import AlreadyRunningError, TelegramService
@@ -56,6 +61,20 @@ class TgTuiApp(App):
         self.exit()
 
 
+def _setup_logging(debug: bool) -> None:
+    """File logging only — the terminal belongs to the TUI."""
+    handler = RotatingFileHandler(log_file(), maxBytes=1_000_000, backupCount=1)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    )
+    root = logging.getLogger()
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG if debug else logging.INFO)
+    logging.getLogger(__package__).info(
+        "tgtui starting (debug=%s), log file: %s", debug, log_file()
+    )
+
+
 async def _amain() -> None:
     app = TgTuiApp()
     try:
@@ -67,8 +86,16 @@ async def _amain() -> None:
 
 
 def main() -> None:
-    import asyncio
-
+    parser = argparse.ArgumentParser(
+        prog="tgtui", description="Telegram in your terminal, keyboard only."
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=f"verbose logging (incl. Telethon protocol) to {log_file()}",
+    )
+    args = parser.parse_args()
+    _setup_logging(debug=args.debug)
     asyncio.run(_amain())
 
 

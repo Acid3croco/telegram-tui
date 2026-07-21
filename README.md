@@ -68,6 +68,16 @@ sidebar.
 - Messages are rendered as plain text — chat content can't inject terminal
   formatting.
 
+## Troubleshooting
+
+- Logs go to `~/.local/state/tgtui/tgtui.log`. Run `tgtui --debug` for full
+  verbosity (including Telethon's protocol logging) and
+  `tail -f ~/.local/state/tgtui/tgtui.log` in another terminal to watch live.
+- Connecting and the authorization check time out after 40s/20s with a
+  visible error instead of hanging — retry from the screen you're on.
+- "tgtui is already running in another terminal": only one instance can use
+  the session at a time.
+
 ## Development
 
 ```bash

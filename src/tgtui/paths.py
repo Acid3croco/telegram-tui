@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 
-from platformdirs import user_config_dir, user_data_dir
+from platformdirs import user_config_dir, user_data_dir, user_state_dir
 
 APP_NAME = "tgtui"
 
@@ -30,6 +30,10 @@ def config_file() -> Path:
 
 def session_file() -> Path:
     return _private_dir(user_data_dir(APP_NAME)) / "tgtui.session"
+
+
+def log_file() -> Path:
+    return _private_dir(user_state_dir(APP_NAME)) / "tgtui.log"
 
 
 def load_config() -> dict | None:

@@ -9,6 +9,7 @@ model to a callback.
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import logging
 import platform
@@ -24,6 +25,11 @@ from .paths import secure_session_file, session_file
 # longer surfaces as FloodWaitError so the UI can show a countdown instead of
 # silently freezing.
 FLOOD_SLEEP_THRESHOLD = 15
+
+# Telethon's connect()/RPCs have no timeout of their own: a wedged init
+# request would otherwise hang "Connecting…" forever with no feedback.
+CONNECT_TIMEOUT = 40
+RPC_TIMEOUT = 20
 
 log = logging.getLogger(__name__)
 
@@ -93,7 +99,16 @@ class TelegramService:
             sequential_updates=True,
         )
         client.parse_mode = None
-        await client.connect()
+        log.info("connecting to Telegram")
+        try:
+            await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT)
+        except (TimeoutError, asyncio.TimeoutError):
+            log.warning("connect timed out after %ss", CONNECT_TIMEOUT)
+            await client.disconnect()
+            raise ConnectionError(
+                f"timed out after {CONNECT_TIMEOUT}s — check your network and retry"
+            ) from None
+        log.info("connected")
         secure_session_file()
         client.add_event_handler(self._handle_new_message, events.NewMessage())
         client.add_event_handler(self._handle_edited, events.MessageEdited())
@@ -110,7 +125,16 @@ class TelegramService:
     # -- Login state machine (driven by the onboarding screen) ---------------
 
     async def is_authorized(self) -> bool:
-        return await self.client.is_user_authorized()
+        try:
+            authorized = await asyncio.wait_for(
+                self.client.is_user_authorized(), timeout=RPC_TIMEOUT
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            raise ConnectionError(
+                f"Telegram did not answer within {RPC_TIMEOUT}s — retry"
+            ) from None
+        log.info("authorized: %s", authorized)
+        return authorized
 
     async def send_code(self, phone: str) -> None:
         sent = await self.client.send_code_request(phone)
