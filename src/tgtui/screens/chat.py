@@ -72,15 +72,32 @@ class ChatScreen(Screen):
             super().__init__()
             self.item = item
 
+    class ReadMark(Message):
+        def __init__(self, chat_id: int, max_id: int) -> None:
+            super().__init__()
+            self.chat_id = chat_id
+            self.max_id = max_id
+
+    class Typing(Message):
+        def __init__(self, chat_id: int, name: str, action: str | None) -> None:
+            super().__init__()
+            self.chat_id = chat_id
+            self.name = name
+            self.action = action  # None means the action was cancelled
+
     def __init__(self) -> None:
         super().__init__()
         self.chats: list[ChatItem] = []
         self.current_chat_id: int | None = None
         self._row_labels: dict[int, Label] = {}
         self._msg_widgets: dict[int, Static] = {}
+        self._msg_items: dict[int, MessageItem] = {}
         self._reloading_dialogs = False
         self._loading_chat_id: int | None = None
         self._live_buffer: list[MessageItem] = []
+        # Transient typing/recording hints: chat_id -> (display text, timer).
+        # Telegram actions are valid for ~6s unless renewed or cancelled.
+        self._typing: dict[int, tuple[str, object]] = {}
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -88,6 +105,7 @@ class ChatScreen(Screen):
             yield ChatList(id="chats")
             with Vertical(id="content"):
                 yield VerticalScroll(id="messages")
+                yield Static("", id="activity")
                 yield Composer(
                     placeholder="Type a message — Enter to send, Esc for chat list",
                     id="composer",
@@ -98,6 +116,12 @@ class ChatScreen(Screen):
         service = self.app.service
         service.on_message = lambda item: self.post_message(self.Incoming(item))
         service.on_edit = lambda item: self.post_message(self.Edited(item))
+        service.on_read = lambda chat_id, max_id: self.post_message(
+            self.ReadMark(chat_id, max_id)
+        )
+        service.on_typing = lambda chat_id, name, action: self.post_message(
+            self.Typing(chat_id, name, action)
+        )
         self.run_worker(self._load_all_dialogs(), exclusive=True, group="dialogs")
         self.run_worker(self.app.service.catch_up(), group="catchup")
 
@@ -162,11 +186,14 @@ class ChatScreen(Screen):
         parts.append((chat.title, "bold"))
         if chat.unread:
             parts.append((f" ({chat.unread})", "bold yellow"))
-        preview = chat.last_message[:SIDEBAR_PREVIEW_LEN]
         text = Text.assemble(*parts)
-        if preview:
+        typing = self._typing.get(chat.id)
+        if typing is not None:
             text.append("\n")
-            text.append(preview, style="dim")
+            text.append(typing[0][:SIDEBAR_PREVIEW_LEN], style="italic cyan")
+        elif chat.last_message:
+            text.append("\n")
+            text.append(chat.last_message[:SIDEBAR_PREVIEW_LEN], style="dim")
         text.truncate(200)
         return text
 
@@ -189,6 +216,7 @@ class ChatScreen(Screen):
 
     def _open_chat(self, chat: ChatItem) -> None:
         self.current_chat_id = chat.id
+        self._refresh_activity()
         self.query_one("#composer", Input).focus()
         self.run_worker(self._load_history(chat.id), exclusive=True, group="history")
 
@@ -196,6 +224,7 @@ class ChatScreen(Screen):
         container = self.query_one("#messages", VerticalScroll)
         await container.remove_children()
         self._msg_widgets.clear()
+        self._msg_items.clear()
         self._loading_chat_id = chat_id
         self._live_buffer = []
         try:
@@ -236,6 +265,9 @@ class ChatScreen(Screen):
         # Message bodies are appended as plain Text: a chat message containing
         # [bold] or ANSI escapes must never become terminal formatting.
         text = Text.assemble((item.sender, style), (f"  {when}", "dim"))
+        if item.out:
+            # ✓ = sent, ✓✓ = seen (Telegram exposes no "delivered" state).
+            text.append("  ✓✓" if item.read else "  ✓", style="dim green")
         if item.edited:
             text.append("  (edited)", style="dim italic")
         text.append("\n")
@@ -250,6 +282,7 @@ class ChatScreen(Screen):
             classes="msg out" if item.out else "msg",
         )
         self._msg_widgets[item.id] = widget
+        self._msg_items[item.id] = item
         self.query_one("#messages", VerticalScroll).mount(widget)
 
     def _update_preview(self, chat: ChatItem, item: MessageItem) -> None:
@@ -259,6 +292,8 @@ class ChatScreen(Screen):
 
     def on_chat_screen_incoming(self, event: Incoming) -> None:
         item = event.item
+        if not item.out:
+            self._clear_typing(item.chat_id)  # a message ends the action
         chat = self._find_chat(item.chat_id)
         if chat is None:
             chat = ChatItem(
@@ -288,6 +323,51 @@ class ChatScreen(Screen):
             self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
             if not item.out:
                 self.run_worker(self.app.service.mark_read(item.chat_id), group="read")
+
+    # -- Read receipts and typing hints --------------------------------------
+
+    def on_chat_screen_read_mark(self, event: ReadMark) -> None:
+        if event.chat_id != self.current_chat_id:
+            return
+        for msg_id, item in self._msg_items.items():
+            if item.out and not item.read and msg_id <= event.max_id:
+                item.read = True
+                self._msg_widgets[msg_id].update(self._render_message(item))
+
+    def on_chat_screen_typing(self, event: Typing) -> None:
+        old = self._typing.pop(event.chat_id, None)
+        if old is not None:
+            old[1].stop()
+        if event.action is not None:
+            display = f"{event.name} is {event.action}" if event.name else event.action
+            timer = self.set_timer(
+                6, lambda chat_id=event.chat_id: self._clear_typing(chat_id)
+            )
+            self._typing[event.chat_id] = (display, timer)
+        chat = self._find_chat(event.chat_id)
+        if chat is not None:
+            self._refresh_row(chat)
+        if event.chat_id == self.current_chat_id:
+            self._refresh_activity()
+
+    def _clear_typing(self, chat_id: int) -> None:
+        if self._typing.pop(chat_id, None) is None:
+            return
+        chat = self._find_chat(chat_id)
+        if chat is not None:
+            self._refresh_row(chat)
+        if chat_id == self.current_chat_id:
+            self._refresh_activity()
+
+    def _refresh_activity(self) -> None:
+        typing = (
+            self._typing.get(self.current_chat_id)
+            if self.current_chat_id is not None
+            else None
+        )
+        self.query_one("#activity", Static).update(
+            Text(typing[0], style="italic cyan") if typing else ""
+        )
 
     def on_chat_screen_edited(self, event: Edited) -> None:
         item = event.item
@@ -355,10 +435,10 @@ class ChatScreen(Screen):
 
     def action_scroll_messages(self, direction: int) -> None:
         container = self.query_one("#messages", VerticalScroll)
-        if direction < 0:
-            container.scroll_page_up(animate=False)
-        else:
-            container.scroll_page_down(animate=False)
+        # 90% of a page, so the old top edge stays visible as the new bottom
+        # (or vice versa) and the reader keeps their bearings.
+        step = max(1, round(container.container_size.height * 0.9))
+        container.scroll_relative(y=direction * step, animate=False)
 
     def action_refresh(self) -> None:
         self.run_worker(self._load_all_dialogs(), exclusive=True, group="dialogs")

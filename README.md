@@ -57,7 +57,10 @@ tgtui
 | `Ctrl+Q` | anywhere | quit |
 
 Incoming messages appear live; unread counts and previews update in the
-sidebar.
+sidebar. Your outgoing messages show `✓` (sent) and `✓✓` (seen) — Telegram
+exposes no separate "delivered" state. When the other side is typing,
+recording or uploading, a hint appears above the composer and replaces the
+chat's preview in the sidebar.
 
 ## Security notes
 

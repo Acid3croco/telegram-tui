@@ -81,6 +81,12 @@
     color: $text;
 }
 
+/* One-line gap above the composer; doubles as the typing-indicator line. */
+#activity {
+    height: 1;
+    padding: 0 1;
+}
+
 #composer {
     dock: bottom;
 }

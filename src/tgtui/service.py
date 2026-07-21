@@ -16,6 +16,7 @@ import platform
 from collections.abc import Callable
 
 from telethon import TelegramClient, events, utils
+from telethon.tl import types as tl
 
 from . import __version__
 from .models import ChatItem, MessageItem
@@ -49,8 +50,13 @@ class TelegramService:
         # network (a per-event get_entity is a classic flood-wait trigger).
         self._chat_names: dict[int, str] = {}
         self._sender_names: dict[int, str] = {}
+        # Per-chat max outgoing message id the peer has read (✓✓ threshold).
+        self._read_outbox: dict[int, int] = {}
         self.on_message: Callable[[MessageItem], None] | None = None
         self.on_edit: Callable[[MessageItem], None] | None = None
+        self.on_read: Callable[[int, int], None] | None = None  # chat_id, max_id
+        # chat_id, sender name ("" if unknown), action text (None = cancelled)
+        self.on_typing: Callable[[int, str, str | None], None] | None = None
 
     @property
     def connected(self) -> bool:
@@ -112,6 +118,7 @@ class TelegramService:
         secure_session_file()
         client.add_event_handler(self._handle_new_message, events.NewMessage())
         client.add_event_handler(self._handle_edited, events.MessageEdited())
+        client.add_event_handler(self._handle_raw, events.Raw())
         self.client = client
         self._creds = (api_id, api_hash)
 
@@ -171,6 +178,7 @@ class TelegramService:
                 preview = "[media]"
             title = dialog.name or "Unnamed chat"
             self._chat_names[dialog.id] = title
+            self._read_outbox[dialog.id] = dialog.dialog.read_outbox_max_id or 0
             if dialog.id > 0:  # private chat: the peer's name is the title
                 self._sender_names.setdefault(dialog.id, title)
             chats.append(
@@ -253,6 +261,8 @@ class TelegramService:
             out=bool(message.out),
             chat_title=chat_title,
             edited=message.edit_date is not None,
+            read=bool(message.out)
+            and message.id <= self._read_outbox.get(chat_id, 0),
         )
 
     async def _handle_new_message(self, event) -> None:
@@ -264,6 +274,80 @@ class TelegramService:
             log.warning("dropped incoming message update", exc_info=True)
             return
         self.on_message(item)
+
+    _ACTION_TEXT = [
+        (tl.SendMessageTypingAction, "typing…"),
+        (tl.SendMessageRecordAudioAction, "recording a voice message…"),
+        (tl.SendMessageUploadAudioAction, "sending a voice message…"),
+        (tl.SendMessageRecordVideoAction, "recording a video…"),
+        (tl.SendMessageUploadVideoAction, "sending a video…"),
+        (tl.SendMessageUploadPhotoAction, "sending a photo…"),
+        (tl.SendMessageUploadDocumentAction, "sending a file…"),
+        (tl.SendMessageRecordRoundAction, "recording a video message…"),
+        (tl.SendMessageUploadRoundAction, "sending a video message…"),
+        (tl.SendMessageGeoLocationAction, "sending a location…"),
+        (tl.SendMessageChooseStickerAction, "choosing a sticker…"),
+        (tl.SendMessageGamePlayAction, "playing a game…"),
+    ]
+
+    def _action_text(self, action) -> str | None:
+        if isinstance(action, tl.SendMessageCancelAction):
+            return None
+        for cls, text in self._ACTION_TEXT:
+            if isinstance(action, cls):
+                return text
+        return "doing something…"
+
+    def _emit_typing(self, chat_id: int, user_id: int | None, action) -> None:
+        if self.on_typing is None:
+            return
+        name = self._sender_names.get(user_id, "") if user_id else ""
+        self.on_typing(chat_id, name, self._action_text(action))
+
+    async def _handle_raw(self, update) -> None:
+        """Read receipts and typing hints arrive only as raw MTProto updates.
+
+        Nothing here may touch the network — cache lookups only.
+        """
+        if isinstance(update, tl.UpdateReadHistoryOutbox):
+            chat_id = utils.get_peer_id(update.peer)
+        elif isinstance(update, tl.UpdateReadChannelOutbox):
+            chat_id = utils.get_peer_id(tl.PeerChannel(update.channel_id))
+        elif isinstance(update, tl.UpdateUserTyping):
+            self._emit_typing(update.user_id, update.user_id, update.action)
+            return
+        elif isinstance(update, tl.UpdateChatUserTyping):
+            user_id = (
+                update.from_id.user_id
+                if isinstance(update.from_id, tl.PeerUser)
+                else None
+            )
+            self._emit_typing(
+                utils.get_peer_id(tl.PeerChat(update.chat_id)),
+                user_id,
+                update.action,
+            )
+            return
+        elif isinstance(update, tl.UpdateChannelUserTyping):
+            user_id = (
+                update.from_id.user_id
+                if isinstance(update.from_id, tl.PeerUser)
+                else None
+            )
+            self._emit_typing(
+                utils.get_peer_id(tl.PeerChannel(update.channel_id)),
+                user_id,
+                update.action,
+            )
+            return
+        else:
+            return
+        # Read-outbox branch (first two cases fall through to here).
+        known = self._read_outbox.get(chat_id, 0)
+        if update.max_id > known:
+            self._read_outbox[chat_id] = update.max_id
+            if self.on_read is not None:
+                self.on_read(chat_id, update.max_id)
 
     async def _handle_edited(self, event) -> None:
         if self.on_edit is None:

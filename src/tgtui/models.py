@@ -26,3 +26,4 @@ class MessageItem:
     out: bool = False
     chat_title: str = ""
     edited: bool = False
+    read: bool = False  # outgoing only: True once the peer has seen it

@@ -179,6 +179,46 @@ async def test_pgup_pgdn_scroll_without_stealing_focus():
         assert isinstance(app.focused, Composer)
 
 
+async def test_read_marks_upgrade_to_seen():
+    from tgtui.models import MessageItem
+    from tgtui.screens.chat import ChatScreen
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        screen = app.screen
+        sent = MessageItem(
+            id=50, chat_id=1, sender="You", text="yo", date=None, out=True
+        )
+        screen.post_message(ChatScreen.Incoming(sent))
+        await pilot.pause()
+        assert "✓✓" not in str(screen._msg_widgets[50].render())
+        screen.post_message(ChatScreen.ReadMark(chat_id=1, max_id=50))
+        await pilot.pause()
+        assert "✓✓" in str(screen._msg_widgets[50].render())
+
+
+async def test_typing_hint_shows_and_clears_on_message():
+    from textual.widgets import Static
+
+    from tgtui.models import MessageItem
+    from tgtui.screens.chat import ChatScreen
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        screen = app.screen
+        screen.post_message(ChatScreen.Typing(chat_id=1, name="Alice", action="typing…"))
+        await pilot.pause()
+        assert "typing…" in str(screen.query_one("#activity", Static).render())
+        incoming = MessageItem(
+            id=60, chat_id=1, sender="Alice", text="here!", date=None
+        )
+        screen.post_message(ChatScreen.Incoming(incoming))
+        await pilot.pause()
+        assert str(screen.query_one("#activity", Static).render()) == ""
+
+
 def test_config_roundtrip(tmp_path, monkeypatch):
     from tgtui import paths
 
