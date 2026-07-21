@@ -14,11 +14,11 @@ chats, unlike a bot).
 Requires Python 3.11+.
 
 ```bash
-uv tool install git+https://github.com/<you>/telegram-tui
+uv tool install git+https://github.com/Acid3croco/telegram-tui
 # or from a local checkout:
 uv tool install /path/to/telegram-tui
 # or with pipx:
-pipx install /path/to/telegram-tui
+pipx install git+https://github.com/Acid3croco/telegram-tui
 ```
 
 Then run:
