@@ -34,6 +34,7 @@ class TgTuiApp(App):
             return
         try:
             await self.service.connect(config["api_id"], config["api_hash"])
+            authorized = await self.service.is_authorized()
         except AlreadyRunningError:
             self.exit(
                 return_code=1,
@@ -45,7 +46,7 @@ class TgTuiApp(App):
                 OnboardingScreen(start_at="api_id", error=f"Could not connect: {exc}")
             )
             return
-        if await self.service.is_authorized():
+        if authorized:
             self.push_screen(ChatScreen())
         else:
             self.push_screen(OnboardingScreen(start_at="phone"))
@@ -55,8 +56,20 @@ class TgTuiApp(App):
         self.exit()
 
 
+async def _amain() -> None:
+    app = TgTuiApp()
+    try:
+        await app.run_async()
+    finally:
+        # Guaranteed teardown on every exit path (worker crash, SIGTERM, …),
+        # not just the ctrl+q action.
+        await app.service.disconnect()
+
+
 def main() -> None:
-    TgTuiApp().run()
+    import asyncio
+
+    asyncio.run(_amain())
 
 
 if __name__ == "__main__":

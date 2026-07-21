@@ -10,6 +10,7 @@ model to a callback.
 from __future__ import annotations
 
 import fcntl
+import logging
 import platform
 from collections.abc import Callable
 
@@ -23,6 +24,8 @@ from .paths import secure_session_file, session_file
 # longer surfaces as FloodWaitError so the UI can show a countdown instead of
 # silently freezing.
 FLOOD_SLEEP_THRESHOLD = 15
+
+log = logging.getLogger(__name__)
 
 
 class AlreadyRunningError(Exception):
@@ -85,6 +88,9 @@ class TelegramService:
             system_version=uname.release or "unknown",
             app_version=__version__,
             flood_sleep_threshold=FLOOD_SLEEP_THRESHOLD,
+            # Safe now that the event path never touches the network: updates
+            # are delivered in order instead of racing in per-update tasks.
+            sequential_updates=True,
         )
         client.parse_mode = None
         await client.connect()
@@ -231,6 +237,7 @@ class TelegramService:
         try:
             item = await self._to_item(event.message)
         except Exception:
+            log.warning("dropped incoming message update", exc_info=True)
             return
         self.on_message(item)
 
@@ -240,5 +247,6 @@ class TelegramService:
         try:
             item = await self._to_item(event.message)
         except Exception:
+            log.warning("dropped message-edit update", exc_info=True)
             return
         self.on_edit(item)

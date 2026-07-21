@@ -9,7 +9,7 @@ from list indices, so concurrent updates can't open the wrong chat.
 from __future__ import annotations
 
 from rich.text import Text
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, SlowModeWaitError
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -78,15 +78,20 @@ class ChatScreen(Screen):
         service = self.app.service
         service.on_message = lambda item: self.post_message(self.Incoming(item))
         service.on_edit = lambda item: self.post_message(self.Edited(item))
-        self.run_worker(self._load_dialogs(), exclusive=True, group="dialogs")
+        self.run_worker(self._load_all_dialogs(), exclusive=True, group="dialogs")
         self.run_worker(self.app.service.catch_up(), group="catchup")
 
     # -- Sidebar -------------------------------------------------------------
 
-    async def _load_dialogs(self) -> None:
+    async def _load_all_dialogs(self) -> None:
+        """Paint fast from the first page, then fill in the full list."""
+        await self._load_dialogs(limit=60)
+        await self._load_dialogs(limit=500)
+
+    async def _load_dialogs(self, limit: int = 60) -> None:
         chat_list = self.query_one("#chats", ChatList)
         try:
-            fetched = await self.app.service.fetch_dialogs()
+            fetched = await self.app.service.fetch_dialogs(limit=limit)
         except FloodWaitError as exc:
             self.notify(
                 f"Telegram rate limit — retry in {exc.seconds}s (press r).",
@@ -289,6 +294,13 @@ class ChatScreen(Screen):
     async def _send(self, chat_id: int, text: str) -> None:
         try:
             item = await self.app.service.send(chat_id, text)
+        except SlowModeWaitError as exc:
+            self.notify(
+                f"Slow mode — you can send again in {exc.seconds}s.",
+                severity="warning",
+            )
+            self._restore_composer(text)
+            return
         except FloodWaitError as exc:
             self.notify(
                 f"Rate limited — wait {exc.seconds}s before sending.",
@@ -319,7 +331,7 @@ class ChatScreen(Screen):
         self.query_one("#chats", ChatList).focus()
 
     def action_refresh(self) -> None:
-        self.run_worker(self._load_dialogs(), exclusive=True, group="dialogs")
+        self.run_worker(self._load_all_dialogs(), exclusive=True, group="dialogs")
         if self.current_chat_id is not None:
             self.run_worker(
                 self._load_history(self.current_chat_id),

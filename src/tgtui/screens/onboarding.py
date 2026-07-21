@@ -17,6 +17,7 @@ from telethon.errors import (
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     PhoneNumberInvalidError,
+    PhoneNumberUnoccupiedError,
     SessionPasswordNeededError,
 )
 from textual.app import ComposeResult
@@ -185,7 +186,9 @@ class OnboardingScreen(Screen):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self._busy:
             return
-        self.run_worker(self._advance(event.value.strip()), exclusive=True)
+        # 2FA passwords may legitimately contain leading/trailing spaces.
+        value = event.value if self._step == "password" else event.value.strip()
+        self.run_worker(self._advance(value), exclusive=True)
 
     async def _advance(self, value: str) -> None:
         step = self._step
@@ -218,7 +221,17 @@ class OnboardingScreen(Screen):
             self._set_busy(False)
             self._show_step("api_id", error=f"Could not connect: {exc}")
             return
+        try:
+            authorized = await service.is_authorized()
+        except Exception:
+            authorized = False
         self._set_busy(False)
+        if authorized:
+            # A valid session already exists (e.g. config was deleted but the
+            # session file survived) — no need to log in again.
+            save_config(api_id, api_hash)
+            self._finish()
+            return
         # Not saved yet: Telegram only validates credentials at the first real
         # request (send_code). Persisting now could store a typo'd pair.
         self._pending_creds = (api_id, api_hash)
@@ -267,6 +280,16 @@ class OnboardingScreen(Screen):
         except PhoneCodeExpiredError:
             self._set_busy(False)
             self._show_step("phone", error="Code expired — request a new one.")
+            return
+        except PhoneNumberUnoccupiedError:
+            self._set_busy(False)
+            self._show_step(
+                "phone",
+                error=(
+                    "No Telegram account exists for that number. Create one "
+                    "in an official Telegram app first, then come back."
+                ),
+            )
             return
         except FloodWaitError as exc:
             self._set_busy(False)
