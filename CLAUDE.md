@@ -1,0 +1,43 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+```bash
+uv sync                                  # install deps (Python 3.13 pinned in .python-version)
+uv run pytest -q                         # run all tests
+uv run pytest tests/test_app.py::test_ctrl_k_search_jumps_to_chat  # single test
+uv run ruff check src tests              # lint (CI-enforced)
+uv run ruff format src tests             # format (CI checks --check)
+uv run tgtui --debug                     # run the app; logs to ~/.local/state/tgtui/tgtui.log
+uv tool install --force --reinstall --python 3.13 .   # install/update the real `tgtui` command
+```
+
+Releases: push a `v*` tag → `.github/workflows/release.yml` publishes to PyPI via trusted publishing (environment `pypi`).
+
+**Version bumps live in TWO places** — `pyproject.toml` and `src/tgtui/__init__.py` (`__version__` is sent to Telegram as `app_version`). Always bump before reinstalling: **uv caches built wheels by version**, so `uv tool install --force` without a bump silently ships the previous build (this caused a real production bug — see git log for `0.2.0`).
+
+## Architecture
+
+Three layers, one asyncio loop:
+
+- **`service.py` (TelegramService)** — owns the Telethon client. The ONLY file that touches Telethon objects. Translates everything into the plain dataclasses in `models.py` (`ChatItem`, `MessageItem`) and exposes callbacks (`on_message`, `on_edit`, `on_read`, `on_typing`) that the UI assigns.
+- **`screens/`** — Textual UI. `onboarding.py` is a step state machine (Telegram auth errors are transitions, never crashes). `chat.py` is the main screen and holds the client-side cache: dialog list, unread counts, message widgets, read-mark boundary, typing timers. Telethon keeps no chat database, so this cache IS the client. `search.py` is the Ctrl+K palette (tdesktop-style word-prefix matching, accent-folded).
+- **`app.py`** — entrypoint, wiring, logging, guaranteed `service.disconnect()` in a `finally`.
+
+Event flow: Telethon handler (in service) → plain-model callback → `screen.post_message(...)` → `on_chat_screen_*` handler. Handlers on the Telethon side must stay tiny and cache-only.
+
+## Invariants (each one fixed a real bug — don't regress them)
+
+- **`TgTuiApp.on_mount` resets the loop's task factory to `None`.** Textual installs asyncio's eager task factory on real terminals; under it, Telethon's sender loops die at `create_task` and every RPC hangs forever. Headless `run_test()` does NOT reproduce this — only a real TTY does (test manually via tmux).
+- **No network in the update/event path.** `_to_item(..., allow_fetch=False)` (the default) resolves names from `_sender_names`/`_chat_names` caches only. Per-event `get_entity` calls are a flood-ban trigger. `allow_fetch=True` is only for batch contexts (history, send result).
+- **All Telegram-controlled or exception-derived text renders as plain `rich.text.Text`** (or `markup=False` for `notify()`). Textual parses `[...]` as markup; a message or error containing `[/x]` crashes the app otherwise.
+- **Telethon RPCs that gate the UI get `asyncio.wait_for` timeouts** (`CONNECT_TIMEOUT`/`RPC_TIMEOUT`) — Telethon has none of its own and a wedged request means an unexplained frozen UI.
+- **The session file is a credential** (full account access, no 2FA re-prompt): XDG data dir, 0600, flock single-instance guard in `_acquire_lock`. Config is saved only after Telegram validates credentials (at send_code), never at connect (connect succeeds with garbage creds).
+- **Sidebar selection resolves by `ChatRow.chat_id`, never by list index** — index↔`self.chats` coupling desyncs under concurrent updates.
+- **Live messages arriving during a history fetch are buffered** (`_live_buffer`) and flushed after the batch, else they render above older history.
+
+## Testing
+
+`tests/test_app.py` runs everything offline: onboarding via the real `TgTuiApp` with isolated XDG dirs (autouse fixture), chat behavior via a `Host` app + `FakeService` stub. Extend `FakeService` when adding service methods — `ChatScreen` calls them unconditionally. Keyboard flows are tested with `pilot.press(...)`; anything involving the real terminal driver (eager tasks, rendering) needs a manual tmux run, not `run_test()`.
