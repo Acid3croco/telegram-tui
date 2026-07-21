@@ -2,7 +2,8 @@
 
 The screen keeps its own in-memory cache of dialogs and visible messages —
 Telethon provides the socket, not a database, so unread counts, previews and
-dedup all live here.
+dedup all live here. Selection is resolved from the row's own chat id, never
+from list indices, so concurrent updates can't open the wrong chat.
 """
 
 from __future__ import annotations
@@ -19,6 +20,13 @@ from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, St
 from ..models import ChatItem, MessageItem
 
 SIDEBAR_PREVIEW_LEN = 34
+
+
+class ChatRow(ListItem):
+    def __init__(self, label: Label, chat_id: int) -> None:
+        super().__init__(label)
+        self.chat_id = chat_id
+        self.chat_label = label
 
 
 class ChatList(ListView):
@@ -50,6 +58,9 @@ class ChatScreen(Screen):
         self.current_chat_id: int | None = None
         self._row_labels: dict[int, Label] = {}
         self._msg_widgets: dict[int, Static] = {}
+        self._reloading_dialogs = False
+        self._loading_chat_id: int | None = None
+        self._live_buffer: list[MessageItem] = []
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -75,7 +86,7 @@ class ChatScreen(Screen):
     async def _load_dialogs(self) -> None:
         chat_list = self.query_one("#chats", ChatList)
         try:
-            self.chats = await self.app.service.fetch_dialogs()
+            fetched = await self.app.service.fetch_dialogs()
         except FloodWaitError as exc:
             self.notify(
                 f"Telegram rate limit — retry in {exc.seconds}s (press r).",
@@ -83,25 +94,47 @@ class ChatScreen(Screen):
             )
             return
         except Exception as exc:
-            self.notify(f"Could not load chats: {exc}", severity="error")
+            self.notify(f"Could not load chats: {exc}", severity="error", markup=False)
             return
-        await chat_list.clear()
-        self._row_labels.clear()
-        for chat in self.chats:
-            label = Label(self._chat_label(chat))
-            self._row_labels[chat.id] = label
-            await chat_list.append(ListItem(label))
+        self._reloading_dialogs = True
+        try:
+            self.chats = fetched
+            await chat_list.clear()
+            self._row_labels.clear()
+            for chat in list(self.chats):
+                await self._append_row(chat_list, chat)
+            # Chats that arrived via live events while the rebuild yielded to
+            # the event loop have no row yet — reconcile them.
+            for chat in list(self.chats):
+                if chat.id not in self._row_labels:
+                    await self._append_row(chat_list, chat)
+        finally:
+            self._reloading_dialogs = False
+        self._restore_cursor(chat_list)
+
+    async def _append_row(self, chat_list: ChatList, chat: ChatItem) -> None:
+        label = Label(self._chat_label(chat))
+        self._row_labels[chat.id] = label
+        await chat_list.append(ChatRow(label, chat.id))
+
+    def _restore_cursor(self, chat_list: ChatList) -> None:
+        if not self.chats:
+            return
+        index = 0
+        if self.current_chat_id is not None:
+            for i, chat in enumerate(self.chats):
+                if chat.id == self.current_chat_id:
+                    index = i
+                    break
+        chat_list.index = index
         if self.current_chat_id is None:
             chat_list.focus()
-            if self.chats:
-                chat_list.index = 0
 
     def _chat_label(self, chat: ChatItem) -> Text:
-        title = chat.title
-        parts: list[tuple[str, str] | str] = []
+        parts: list[tuple[str, str]] = []
         if chat.pinned:
             parts.append(("📌 ", ""))
-        parts.append((title, "bold"))
+        parts.append((chat.title, "bold"))
         if chat.unread:
             parts.append((f" ({chat.unread})", "bold yellow"))
         preview = chat.last_message[:SIDEBAR_PREVIEW_LEN]
@@ -124,15 +157,13 @@ class ChatScreen(Screen):
         return None
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
-        index = self.query_one("#chats", ChatList).index
-        if index is None or not (0 <= index < len(self.chats)):
-            return
-        self._open_chat(self.chats[index])
+        chat_id = getattr(event.item, "chat_id", None)
+        chat = self._find_chat(chat_id) if chat_id is not None else None
+        if chat is not None:
+            self._open_chat(chat)
 
     def _open_chat(self, chat: ChatItem) -> None:
         self.current_chat_id = chat.id
-        chat.unread = 0
-        self._refresh_row(chat)
         self.query_one("#composer", Input).focus()
         self.run_worker(self._load_history(chat.id), exclusive=True, group="history")
 
@@ -140,6 +171,8 @@ class ChatScreen(Screen):
         container = self.query_one("#messages", VerticalScroll)
         await container.remove_children()
         self._msg_widgets.clear()
+        self._loading_chat_id = chat_id
+        self._live_buffer = []
         try:
             messages = await self.app.service.fetch_history(chat_id)
         except FloodWaitError as exc:
@@ -148,13 +181,26 @@ class ChatScreen(Screen):
             )
             return
         except Exception as exc:
-            self.notify(f"Could not load messages: {exc}", severity="error")
+            self.notify(
+                f"Could not load messages: {exc}", severity="error", markup=False
+            )
             return
+        finally:
+            self._loading_chat_id = None
         if chat_id != self.current_chat_id:
             return  # user already moved to another chat
         for item in messages:
             self._append_message(item)
+        # Live messages that arrived mid-fetch are newer than history; the
+        # id-based dedup in _append_message absorbs any overlap.
+        for item in sorted(self._live_buffer, key=lambda m: m.id):
+            self._append_message(item)
+        self._live_buffer = []
         container.scroll_end(animate=False)
+        chat = self._find_chat(chat_id)
+        if chat is not None and chat.unread:
+            chat.unread = 0
+            self._refresh_row(chat)
         self.run_worker(self.app.service.mark_read(chat_id), group="read")
 
     # -- Messages ------------------------------------------------------------
@@ -181,6 +227,11 @@ class ChatScreen(Screen):
         self._msg_widgets[item.id] = widget
         self.query_one("#messages", VerticalScroll).mount(widget)
 
+    def _update_preview(self, chat: ChatItem, item: MessageItem) -> None:
+        chat.last_message = item.text.replace("\n", " ")
+        chat.last_message_id = item.id
+        self._refresh_row(chat)
+
     def on_chat_screen_incoming(self, event: Incoming) -> None:
         item = event.item
         chat = self._find_chat(item.chat_id)
@@ -189,21 +240,27 @@ class ChatScreen(Screen):
                 id=item.chat_id,
                 title=item.chat_title or item.sender,
                 last_message=item.text.replace("\n", " "),
+                last_message_id=item.id,
                 unread=0 if item.out else 1,
             )
             self.chats.append(chat)
-            label = Label(self._chat_label(chat))
-            self._row_labels[chat.id] = label
-            self.query_one("#chats", ChatList).append(ListItem(label))
+            if not self._reloading_dialogs:
+                # During a rebuild the reconcile pass in _load_dialogs adds
+                # the row; adding one here too would duplicate it.
+                self.run_worker(
+                    self._append_row(self.query_one("#chats", ChatList), chat),
+                    group="rows",
+                )
         else:
-            chat.last_message = item.text.replace("\n", " ")
             if not item.out and item.chat_id != self.current_chat_id:
                 chat.unread += 1
-            self._refresh_row(chat)
+            self._update_preview(chat, item)
         if item.chat_id == self.current_chat_id:
-            container = self.query_one("#messages", VerticalScroll)
+            if self._loading_chat_id == item.chat_id:
+                self._live_buffer.append(item)
+                return
             self._append_message(item)
-            container.scroll_end(animate=False)
+            self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
             if not item.out:
                 self.run_worker(self.app.service.mark_read(item.chat_id), group="read")
 
@@ -213,7 +270,7 @@ class ChatScreen(Screen):
         if widget is not None and item.chat_id == self.current_chat_id:
             widget.update(self._render_message(item))
         chat = self._find_chat(item.chat_id)
-        if chat is not None:
+        if chat is not None and item.id == chat.last_message_id:
             chat.last_message = item.text.replace("\n", " ")
             self._refresh_row(chat)
 
@@ -237,17 +294,24 @@ class ChatScreen(Screen):
                 f"Rate limited — wait {exc.seconds}s before sending.",
                 severity="warning",
             )
+            self._restore_composer(text)
             return
         except Exception as exc:
-            self.notify(f"Send failed: {exc}", severity="error")
+            self.notify(f"Send failed: {exc}", severity="error", markup=False)
+            self._restore_composer(text)
             return
         if chat_id == self.current_chat_id:
             self._append_message(item)
             self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
         chat = self._find_chat(chat_id)
         if chat is not None:
-            chat.last_message = item.text.replace("\n", " ")
-            self._refresh_row(chat)
+            self._update_preview(chat, item)
+
+    def _restore_composer(self, text: str) -> None:
+        composer = self.query_one("#composer", Input)
+        if not composer.value:  # don't clobber text typed since the failure
+            composer.value = text
+            composer.cursor_position = len(text)
 
     # -- Actions -------------------------------------------------------------
 

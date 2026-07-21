@@ -9,7 +9,7 @@ from textual.widgets import Static
 from .paths import load_config
 from .screens.chat import ChatScreen
 from .screens.onboarding import OnboardingScreen
-from .service import TelegramService
+from .service import AlreadyRunningError, TelegramService
 
 
 class TgTuiApp(App):
@@ -34,6 +34,12 @@ class TgTuiApp(App):
             return
         try:
             await self.service.connect(config["api_id"], config["api_hash"])
+        except AlreadyRunningError:
+            self.exit(
+                return_code=1,
+                message="tgtui is already running in another terminal.",
+            )
+            return
         except Exception as exc:
             self.push_screen(
                 OnboardingScreen(start_at="api_id", error=f"Could not connect: {exc}")

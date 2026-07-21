@@ -65,6 +65,25 @@ async def test_api_id_accepts_number_then_asks_hash():
         assert app.screen._step == "api_hash"
 
 
+async def test_escape_steps_back():
+    app = TgTuiApp()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("enter")  # welcome -> api_id
+        await pilot.pause()
+        for ch in "12345":
+            await pilot.press(ch)
+        await pilot.press("enter")  # api_id -> api_hash
+        await pilot.pause()
+        assert app.screen._step == "api_hash"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.screen._step == "api_id"
+        await pilot.press("escape")  # api_id has no back step
+        await pilot.pause()
+        assert app.screen._step == "api_id"
+
+
 def test_config_roundtrip(tmp_path, monkeypatch):
     from tgtui import paths
 

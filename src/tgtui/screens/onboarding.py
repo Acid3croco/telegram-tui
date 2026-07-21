@@ -2,11 +2,14 @@
 
 One input, one step at a time. Telegram errors are state transitions here,
 never crashes: a wrong code re-prompts, an expired code goes back to the phone
-step, a 2FA account gets a password step.
+step, a 2FA account gets a password step, and a flood-wait locks the input
+behind a visible countdown. Esc steps backward; credentials are only persisted
+once Telegram has actually accepted them (at the send-code step).
 """
 
 from __future__ import annotations
 
+from rich.text import Text
 from telethon.errors import (
     ApiIdInvalidError,
     FloodWaitError,
@@ -17,9 +20,10 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import Screen
-from textual.widgets import Input, Static
+from textual.widgets import Footer, Input, Static
 
 from ..paths import save_config
 
@@ -42,23 +46,26 @@ Two things to know:
     with owner-only file permissions. The session file grants full
     account access — never share or commit it.
 
-Press Enter to continue."""
+Press Enter to continue. Esc goes back a step at any point."""
 
 STEPS = {
     "welcome": {
         "body": WELCOME_TEXT,
         "placeholder": "Press Enter to continue",
         "password": False,
+        "back": None,
     },
     "api_id": {
         "body": "Enter your api_id (a number, from my.telegram.org):",
         "placeholder": "api_id",
         "password": False,
+        "back": None,
     },
     "api_hash": {
         "body": "Enter your api_hash (a 32-character string):",
         "placeholder": "api_hash",
         "password": False,
+        "back": "api_id",
     },
     "phone": {
         "body": (
@@ -67,6 +74,7 @@ STEPS = {
         ),
         "placeholder": "+33612345678",
         "password": False,
+        "back": "api_hash",
     },
     "code": {
         "body": (
@@ -75,22 +83,29 @@ STEPS = {
         ),
         "placeholder": "12345",
         "password": False,
+        "back": "phone",
     },
     "password": {
         "body": "This account has two-step verification. Enter your password:",
         "placeholder": "2FA password",
         "password": True,
+        "back": "phone",
     },
 }
 
 
 class OnboardingScreen(Screen):
+    BINDINGS = [Binding("escape", "back", "Back")]
+
     def __init__(self, start_at: str = "welcome", error: str = "") -> None:
         super().__init__()
         self._step = start_at
         self._initial_error = error
         self._busy = False
         self._api_id: int | None = None
+        self._pending_creds: tuple[int, str] | None = None
+        self._flood_timer = None
+        self._flood_remaining = 0
 
     def compose(self) -> ComposeResult:
         with Vertical(id="onboarding"):
@@ -98,11 +113,13 @@ class OnboardingScreen(Screen):
             yield Static("", id="ob-body")
             yield Input(id="ob-input")
             yield Static("", id="ob-status")
+        yield Footer()
 
     def on_mount(self) -> None:
         self._show_step(self._step, error=self._initial_error)
 
     def _show_step(self, step: str, error: str = "", status: str = "") -> None:
+        self._cancel_flood()
         self._step = step
         spec = STEPS[step]
         self.query_one("#ob-body", Static).update(spec["body"])
@@ -116,7 +133,8 @@ class OnboardingScreen(Screen):
 
     def _set_status(self, text: str, is_error: bool = False) -> None:
         status = self.query_one("#ob-status", Static)
-        status.update(text)
+        # Plain Text: exception messages must never be parsed as markup.
+        status.update(Text(text))
         status.set_class(is_error, "error")
 
     def _set_busy(self, busy: bool, status: str = "") -> None:
@@ -124,6 +142,45 @@ class OnboardingScreen(Screen):
         self.query_one("#ob-input", Input).disabled = busy
         if status:
             self._set_status(status)
+
+    # -- Flood-wait countdown ------------------------------------------------
+
+    def _start_flood_wait(self, step: str, seconds: int) -> None:
+        """Lock the input behind a countdown — resubmitting during an active
+        flood wait is how Telegram extends the penalty."""
+        self._show_step(step)
+        self.query_one("#ob-input", Input).disabled = True
+        self._flood_remaining = max(int(seconds), 1)
+        self._update_flood_status()
+        self._flood_timer = self.set_interval(1, self._tick_flood)
+
+    def _tick_flood(self) -> None:
+        self._flood_remaining -= 1
+        if self._flood_remaining <= 0:
+            self._show_step(self._step, status="You can try again now.")
+        else:
+            self._update_flood_status()
+
+    def _update_flood_status(self) -> None:
+        minutes, seconds = divmod(self._flood_remaining, 60)
+        self._set_status(
+            f"Rate limited by Telegram — you can retry in {minutes}:{seconds:02d}.",
+            is_error=True,
+        )
+
+    def _cancel_flood(self) -> None:
+        if self._flood_timer is not None:
+            self._flood_timer.stop()
+            self._flood_timer = None
+
+    # -- Step transitions ----------------------------------------------------
+
+    def action_back(self) -> None:
+        if self._busy:
+            return
+        back = STEPS[self._step]["back"]
+        if back is not None:
+            self._show_step(back)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if self._busy:
@@ -162,7 +219,9 @@ class OnboardingScreen(Screen):
             self._show_step("api_id", error=f"Could not connect: {exc}")
             return
         self._set_busy(False)
-        save_config(api_id, api_hash)
+        # Not saved yet: Telegram only validates credentials at the first real
+        # request (send_code). Persisting now could store a typo'd pair.
+        self._pending_creds = (api_id, api_hash)
         self._show_step("phone")
 
     async def _try_send_code(self, phone: str) -> None:
@@ -180,16 +239,16 @@ class OnboardingScreen(Screen):
             return
         except FloodWaitError as exc:
             self._set_busy(False)
-            self._show_step(
-                "phone",
-                error=f"Rate limited by Telegram — wait {exc.seconds}s and try again.",
-            )
+            self._start_flood_wait("phone", exc.seconds)
             return
         except Exception as exc:
             self._set_busy(False)
             self._show_step("phone", error=f"Failed to send code: {exc}")
             return
         self._set_busy(False)
+        if self._pending_creds is not None:
+            save_config(*self._pending_creds)
+            self._pending_creds = None
         self._show_step("code")
 
     async def _try_sign_in_code(self, code: str) -> None:
@@ -211,10 +270,7 @@ class OnboardingScreen(Screen):
             return
         except FloodWaitError as exc:
             self._set_busy(False)
-            self._show_step(
-                "code",
-                error=f"Rate limited — wait {exc.seconds}s and try again.",
-            )
+            self._start_flood_wait("code", exc.seconds)
             return
         except Exception as exc:
             self._set_busy(False)
@@ -231,6 +287,10 @@ class OnboardingScreen(Screen):
         except PasswordHashInvalidError:
             self._set_busy(False)
             self._show_step("password", error="Wrong password, try again.")
+            return
+        except FloodWaitError as exc:
+            self._set_busy(False)
+            self._start_flood_wait("password", exc.seconds)
             return
         except Exception as exc:
             self._set_busy(False)

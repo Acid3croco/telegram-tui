@@ -12,6 +12,7 @@ class ChatItem:
     title: str
     unread: int = 0
     last_message: str = ""
+    last_message_id: int = 0
     pinned: bool = False
 
 

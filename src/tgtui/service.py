@@ -9,6 +9,7 @@ model to a callback.
 
 from __future__ import annotations
 
+import fcntl
 import platform
 from collections.abc import Callable
 
@@ -24,11 +25,21 @@ from .paths import secure_session_file, session_file
 FLOOD_SLEEP_THRESHOLD = 15
 
 
+class AlreadyRunningError(Exception):
+    """Another tgtui process holds the session lock."""
+
+
 class TelegramService:
     def __init__(self) -> None:
         self.client: TelegramClient | None = None
+        self._creds: tuple[int, str] | None = None
         self._phone: str | None = None
         self._code_hash: str | None = None
+        self._lock_fd = None  # open file object holding the flock
+        # Entity-name caches so the event path never resolves names over the
+        # network (a per-event get_entity is a classic flood-wait trigger).
+        self._chat_names: dict[int, str] = {}
+        self._sender_names: dict[int, str] = {}
         self.on_message: Callable[[MessageItem], None] | None = None
         self.on_edit: Callable[[MessageItem], None] | None = None
 
@@ -36,9 +47,33 @@ class TelegramService:
     def connected(self) -> bool:
         return self.client is not None and self.client.is_connected()
 
-    async def connect(self, api_id: int, api_hash: str) -> None:
-        if self.connected:
+    def _acquire_lock(self) -> None:
+        if self._lock_fd is not None:
             return
+        lock_path = session_file().with_suffix(".lock")
+        fd = open(lock_path, "w")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fd.close()
+            raise AlreadyRunningError(
+                "another tgtui instance is already using this session"
+            ) from None
+        self._lock_fd = fd
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            self._lock_fd.close()
+            self._lock_fd = None
+
+    async def connect(self, api_id: int, api_hash: str) -> None:
+        if self.connected and self._creds == (api_id, api_hash):
+            return
+        # Credentials changed (or client is stale): rebuild. Telethon only
+        # validates api_id/api_hash at the first real request, so a connected
+        # client is no proof the old credentials were good.
+        await self.disconnect()
+        self._acquire_lock()
         uname = platform.uname()
         client = TelegramClient(
             str(session_file()),
@@ -57,11 +92,14 @@ class TelegramService:
         client.add_event_handler(self._handle_new_message, events.NewMessage())
         client.add_event_handler(self._handle_edited, events.MessageEdited())
         self.client = client
+        self._creds = (api_id, api_hash)
 
     async def disconnect(self) -> None:
         if self.client is not None:
             await self.client.disconnect()
             self.client = None
+            self._creds = None
+        self._release_lock()
 
     # -- Login state machine (driven by the onboarding screen) ---------------
 
@@ -101,12 +139,17 @@ class TelegramService:
             preview = (message.message or "") if message else ""
             if message is not None and not preview and message.media:
                 preview = "[media]"
+            title = dialog.name or "Unnamed chat"
+            self._chat_names[dialog.id] = title
+            if dialog.id > 0:  # private chat: the peer's name is the title
+                self._sender_names.setdefault(dialog.id, title)
             chats.append(
                 ChatItem(
                     id=dialog.id,
-                    title=dialog.name or "Unnamed chat",
+                    title=title,
                     unread=dialog.unread_count or 0,
                     last_message=preview.replace("\n", " "),
+                    last_message_id=message.id if message else 0,
                     pinned=bool(dialog.pinned),
                 )
             )
@@ -115,13 +158,13 @@ class TelegramService:
     async def fetch_history(self, chat_id: int, limit: int = 50) -> list[MessageItem]:
         messages: list[MessageItem] = []
         async for message in self.client.iter_messages(chat_id, limit=limit):
-            messages.append(await self._to_item(message))
+            messages.append(await self._to_item(message, allow_fetch=True))
         messages.reverse()  # iter_messages yields newest first
         return messages
 
     async def send(self, chat_id: int, text: str) -> MessageItem:
         message = await self.client.send_message(chat_id, text, parse_mode=None)
-        return await self._to_item(message)
+        return await self._to_item(message, allow_fetch=True)
 
     async def mark_read(self, chat_id: int) -> None:
         try:
@@ -131,27 +174,49 @@ class TelegramService:
 
     # -- Internals -----------------------------------------------------------
 
-    async def _to_item(self, message) -> MessageItem:
+    async def _to_item(self, message, allow_fetch: bool = False) -> MessageItem:
+        """Convert a Telethon message to a plain model.
+
+        allow_fetch only holds in batch contexts (history, send result) where
+        entities are bundled and a stray network resolve is rare and cheap.
+        The live event path must stay network-free and falls back to caches.
+        """
+        chat_id = message.chat_id or 0
+        sender_id = message.sender_id or 0
         if message.out:
             sender_name = "You"
         else:
-            try:
-                sender = await message.get_sender()
+            sender = message.sender  # cached entity, never a network call
+            if sender is None and allow_fetch:
+                try:
+                    sender = await message.get_sender()
+                except Exception:
+                    sender = None
+            if sender is not None:
                 sender_name = utils.get_display_name(sender) or "Unknown"
+                self._sender_names[sender_id] = sender_name
+            else:
+                sender_name = self._sender_names.get(
+                    sender_id, self._chat_names.get(chat_id, "Unknown")
+                )
+        chat = message.chat  # cached entity, never a network call
+        if chat is None and allow_fetch:
+            try:
+                chat = await message.get_chat()
             except Exception:
-                sender_name = "Unknown"
+                chat = None
+        if chat is not None:
+            chat_title = utils.get_display_name(chat) or ""
+            if chat_title:
+                self._chat_names[chat_id] = chat_title
+        else:
+            chat_title = self._chat_names.get(chat_id, "")
         text = message.message or ""
         if not text and message.media:
             text = "[media — not supported yet]"
-        chat_title = ""
-        try:
-            chat = await message.get_chat()
-            chat_title = utils.get_display_name(chat) or ""
-        except Exception:
-            pass
         return MessageItem(
             id=message.id,
-            chat_id=message.chat_id or 0,
+            chat_id=chat_id,
             sender=sender_name,
             text=text,
             date=message.date,
