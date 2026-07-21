@@ -1,0 +1,179 @@
+"""Telethon service layer.
+
+Owns the MTProto client and translates between Telethon objects and the plain
+models the UI consumes. Everything runs on the single shared asyncio loop that
+Textual owns — the client is connected with `await connect()` (never
+`run_until_disconnected()`), and update handlers do nothing but hand a plain
+model to a callback.
+"""
+
+from __future__ import annotations
+
+import platform
+from collections.abc import Callable
+
+from telethon import TelegramClient, events, utils
+
+from . import __version__
+from .models import ChatItem, MessageItem
+from .paths import secure_session_file, session_file
+
+# Short flood-waits are slept through transparently by Telethon; anything
+# longer surfaces as FloodWaitError so the UI can show a countdown instead of
+# silently freezing.
+FLOOD_SLEEP_THRESHOLD = 15
+
+
+class TelegramService:
+    def __init__(self) -> None:
+        self.client: TelegramClient | None = None
+        self._phone: str | None = None
+        self._code_hash: str | None = None
+        self.on_message: Callable[[MessageItem], None] | None = None
+        self.on_edit: Callable[[MessageItem], None] | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self.client is not None and self.client.is_connected()
+
+    async def connect(self, api_id: int, api_hash: str) -> None:
+        if self.connected:
+            return
+        uname = platform.uname()
+        client = TelegramClient(
+            str(session_file()),
+            api_id,
+            api_hash,
+            # Honest device metadata: third-party MTProto logins that imitate
+            # official clients are a known account-ban trigger.
+            device_model=f"{uname.system} {uname.machine}".strip() or "PC",
+            system_version=uname.release or "unknown",
+            app_version=__version__,
+            flood_sleep_threshold=FLOOD_SLEEP_THRESHOLD,
+        )
+        client.parse_mode = None
+        await client.connect()
+        secure_session_file()
+        client.add_event_handler(self._handle_new_message, events.NewMessage())
+        client.add_event_handler(self._handle_edited, events.MessageEdited())
+        self.client = client
+
+    async def disconnect(self) -> None:
+        if self.client is not None:
+            await self.client.disconnect()
+            self.client = None
+
+    # -- Login state machine (driven by the onboarding screen) ---------------
+
+    async def is_authorized(self) -> bool:
+        return await self.client.is_user_authorized()
+
+    async def send_code(self, phone: str) -> None:
+        sent = await self.client.send_code_request(phone)
+        self._phone = phone
+        self._code_hash = sent.phone_code_hash
+
+    async def sign_in_code(self, code: str) -> None:
+        """May raise SessionPasswordNeededError (2FA) among others."""
+        await self.client.sign_in(
+            phone=self._phone, code=code, phone_code_hash=self._code_hash
+        )
+        secure_session_file()
+
+    async def sign_in_password(self, password: str) -> None:
+        await self.client.sign_in(password=password)
+        secure_session_file()
+
+    async def catch_up(self) -> None:
+        try:
+            await self.client.catch_up()
+        except Exception:
+            pass  # best-effort gap fill; a manual refresh covers the rest
+
+    # -- Data access ---------------------------------------------------------
+
+    async def fetch_dialogs(self, limit: int = 60) -> list[ChatItem]:
+        """First page only — a full iter_dialogs() on a big account is a
+        classic flood-wait trigger."""
+        chats: list[ChatItem] = []
+        async for dialog in self.client.iter_dialogs(limit=limit):
+            message = dialog.message
+            preview = (message.message or "") if message else ""
+            if message is not None and not preview and message.media:
+                preview = "[media]"
+            chats.append(
+                ChatItem(
+                    id=dialog.id,
+                    title=dialog.name or "Unnamed chat",
+                    unread=dialog.unread_count or 0,
+                    last_message=preview.replace("\n", " "),
+                    pinned=bool(dialog.pinned),
+                )
+            )
+        return chats
+
+    async def fetch_history(self, chat_id: int, limit: int = 50) -> list[MessageItem]:
+        messages: list[MessageItem] = []
+        async for message in self.client.iter_messages(chat_id, limit=limit):
+            messages.append(await self._to_item(message))
+        messages.reverse()  # iter_messages yields newest first
+        return messages
+
+    async def send(self, chat_id: int, text: str) -> MessageItem:
+        message = await self.client.send_message(chat_id, text, parse_mode=None)
+        return await self._to_item(message)
+
+    async def mark_read(self, chat_id: int) -> None:
+        try:
+            await self.client.send_read_acknowledge(chat_id)
+        except Exception:
+            pass  # read receipts are cosmetic; never let them break the UI
+
+    # -- Internals -----------------------------------------------------------
+
+    async def _to_item(self, message) -> MessageItem:
+        if message.out:
+            sender_name = "You"
+        else:
+            try:
+                sender = await message.get_sender()
+                sender_name = utils.get_display_name(sender) or "Unknown"
+            except Exception:
+                sender_name = "Unknown"
+        text = message.message or ""
+        if not text and message.media:
+            text = "[media — not supported yet]"
+        chat_title = ""
+        try:
+            chat = await message.get_chat()
+            chat_title = utils.get_display_name(chat) or ""
+        except Exception:
+            pass
+        return MessageItem(
+            id=message.id,
+            chat_id=message.chat_id or 0,
+            sender=sender_name,
+            text=text,
+            date=message.date,
+            out=bool(message.out),
+            chat_title=chat_title,
+            edited=message.edit_date is not None,
+        )
+
+    async def _handle_new_message(self, event) -> None:
+        if self.on_message is None:
+            return
+        try:
+            item = await self._to_item(event.message)
+        except Exception:
+            return
+        self.on_message(item)
+
+    async def _handle_edited(self, event) -> None:
+        if self.on_edit is None:
+            return
+        try:
+            item = await self._to_item(event.message)
+        except Exception:
+            return
+        self.on_edit(item)
