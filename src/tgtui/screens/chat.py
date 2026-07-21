@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from rich.text import Text
 from telethon.errors import FloodWaitError, SlowModeWaitError
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -36,10 +37,29 @@ class ChatList(ListView):
     ]
 
 
+class Composer(Input):
+    """The message input. Left arrow in an empty composer returns focus to
+    the chat list — a cursor can't move left through no text anyway."""
+
+    class FocusSidebar(Message):
+        pass
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "left" and not self.value:
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.FocusSidebar())
+            return
+        await super()._on_key(event)
+
+
 class ChatScreen(Screen):
     BINDINGS = [
         Binding("escape", "focus_chats", "Chat list"),
         Binding("r", "refresh", "Refresh"),
+        # Input doesn't consume PgUp/PgDn, so these work while typing.
+        Binding("pageup", "scroll_messages(-1)", "Scroll msgs", show=False),
+        Binding("pagedown", "scroll_messages(1)", "Scroll msgs", show=False),
     ]
 
     class Incoming(Message):
@@ -68,7 +88,7 @@ class ChatScreen(Screen):
             yield ChatList(id="chats")
             with Vertical(id="content"):
                 yield VerticalScroll(id="messages")
-                yield Input(
+                yield Composer(
                     placeholder="Type a message — Enter to send, Esc for chat list",
                     id="composer",
                 )
@@ -329,6 +349,16 @@ class ChatScreen(Screen):
 
     def action_focus_chats(self) -> None:
         self.query_one("#chats", ChatList).focus()
+
+    def on_composer_focus_sidebar(self, event: Composer.FocusSidebar) -> None:
+        self.action_focus_chats()
+
+    def action_scroll_messages(self, direction: int) -> None:
+        container = self.query_one("#messages", VerticalScroll)
+        if direction < 0:
+            container.scroll_page_up(animate=False)
+        else:
+            container.scroll_page_down(animate=False)
 
     def action_refresh(self) -> None:
         self.run_worker(self._load_all_dialogs(), exclusive=True, group="dialogs")

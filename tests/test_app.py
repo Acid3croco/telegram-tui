@@ -84,6 +84,101 @@ async def test_escape_steps_back():
         assert app.screen._step == "api_id"
 
 
+class FakeService:
+    """Stands in for TelegramService so ChatScreen is testable offline."""
+
+    def __init__(self):
+        self.on_message = None
+        self.on_edit = None
+
+    async def fetch_dialogs(self, limit=60):
+        from tgtui.models import ChatItem
+
+        return [
+            ChatItem(id=1, title="Alice", last_message="hi"),
+            ChatItem(id=2, title="Bob"),
+        ]
+
+    async def fetch_history(self, chat_id, limit=50):
+        from tgtui.models import MessageItem
+
+        return [
+            MessageItem(id=1, chat_id=chat_id, sender="Alice", text="hello", date=None)
+        ]
+
+    async def send(self, chat_id, text):
+        from tgtui.models import MessageItem
+
+        return MessageItem(
+            id=99, chat_id=chat_id, sender="You", text=text, date=None, out=True
+        )
+
+    async def catch_up(self):
+        pass
+
+    async def mark_read(self, chat_id):
+        pass
+
+
+def _chat_host():
+    from textual.app import App
+
+    from tgtui.screens.chat import ChatScreen
+
+    class Host(App):
+        def __init__(self):
+            super().__init__()
+            self.service = FakeService()
+
+        def on_mount(self):
+            self.push_screen(ChatScreen())
+
+    return Host()
+
+
+async def _open_first_chat(pilot):
+    await pilot.pause()
+    await pilot.press("enter")  # open highlighted chat
+    await pilot.pause()
+
+
+async def test_left_in_empty_composer_focuses_sidebar():
+    from tgtui.screens.chat import ChatList, Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        assert isinstance(app.focused, Composer)
+        await pilot.press("left")
+        await pilot.pause()
+        assert isinstance(app.focused, ChatList)
+
+
+async def test_left_with_text_stays_in_composer():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("h", "i")
+        await pilot.press("left")
+        await pilot.pause()
+        assert isinstance(app.focused, Composer)
+        assert app.focused.value == "hi"
+
+
+async def test_pgup_pgdn_scroll_without_stealing_focus():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("pageup")
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert isinstance(app.focused, Composer)
+
+
 def test_config_roundtrip(tmp_path, monkeypatch):
     from tgtui import paths
 

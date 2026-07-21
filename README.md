@@ -50,6 +50,8 @@ tgtui
 | `Enter` | chat list | open the selected chat |
 | `Enter` | composer | send the message |
 | `Esc` | anywhere | back to the chat list |
+| `←` | empty composer | back to the chat list |
+| `PgUp`/`PgDn` | in a chat | scroll messages (focus stays in the composer) |
 | `Tab` | anywhere | cycle focus |
 | `r` | chat list focused | refresh chats + messages |
 | `Ctrl+Q` | anywhere | quit |
