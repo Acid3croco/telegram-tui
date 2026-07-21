@@ -70,8 +70,7 @@ STEPS = {
     },
     "phone": {
         "body": (
-            "Enter your phone number in international format,\n"
-            "e.g. +33612345678:"
+            "Enter your phone number in international format,\ne.g. +33612345678:"
         ),
         "placeholder": "+33612345678",
         "password": False,

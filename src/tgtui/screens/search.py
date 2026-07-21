@@ -82,7 +82,9 @@ class ChatSearchScreen(ModalScreen["ChatItem | None"]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="search-box"):
-            yield Input(placeholder="Search chats, contacts, @usernames…", id="search-input")
+            yield Input(
+                placeholder="Search chats, contacts, @usernames…", id="search-input"
+            )
             yield ListView(id="search-results")
 
     def on_mount(self) -> None:

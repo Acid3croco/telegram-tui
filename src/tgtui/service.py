@@ -214,9 +214,7 @@ class TelegramService:
             name = utils.get_display_name(user) or (user.username or "Unknown")
             self._sender_names[user.id] = name
             self._chat_names[user.id] = name
-            items.append(
-                ChatItem(id=user.id, title=name, username=user.username or "")
-            )
+            items.append(ChatItem(id=user.id, title=name, username=user.username or ""))
         for chat in result.chats:
             marked = utils.get_peer_id(chat)
             title = getattr(chat, "title", "") or "Unnamed chat"
@@ -304,8 +302,7 @@ class TelegramService:
             out=bool(message.out),
             chat_title=chat_title,
             edited=message.edit_date is not None,
-            read=bool(message.out)
-            and message.id <= self._read_outbox.get(chat_id, 0),
+            read=bool(message.out) and message.id <= self._read_outbox.get(chat_id, 0),
         )
 
     async def _handle_new_message(self, event) -> None:

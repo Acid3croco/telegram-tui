@@ -312,7 +312,9 @@ async def test_typing_hint_shows_and_clears_on_message():
     async with app.run_test() as pilot:
         await _open_first_chat(pilot)
         screen = app.screen
-        screen.post_message(ChatScreen.Typing(chat_id=1, name="Alice", action="typing…"))
+        screen.post_message(
+            ChatScreen.Typing(chat_id=1, name="Alice", action="typing…")
+        )
         await pilot.pause()
         assert "typing…" in str(screen.query_one("#activity", Static).render())
         incoming = MessageItem(

@@ -239,9 +239,8 @@ class ChatScreen(Screen):
             text.append("\n")
             text.append(typing[0][:SIDEBAR_PREVIEW_LEN], style="italic cyan")
         elif chat.last_message:
-            preview_style = "bold" if chat.unread else "dim"
             text.append("\n")
-            text.append(chat.last_message[:SIDEBAR_PREVIEW_LEN], style=preview_style)
+            text.append(chat.last_message[:SIDEBAR_PREVIEW_LEN], style="dim")
         text.truncate(200)
         return text
 
