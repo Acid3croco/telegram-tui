@@ -14,7 +14,7 @@ uv run tgtui --debug                     # run the app; logs to ~/.local/state/t
 uv tool install --force --reinstall --python 3.13 .   # install/update the real `tgtui` command
 ```
 
-Releases: push a `v*` tag → `.github/workflows/release.yml` publishes to PyPI via trusted publishing (environment `pypi`).
+Releases: push a `v*` tag → `.github/workflows/release.yml` builds the sdist + wheel and attaches them to a GitHub Release (no PyPI). Install from a tag with `uv tool install git+https://github.com/Acid3croco/telegram-tui@vX.Y.Z`.
 
 **Version bumps live in TWO places** — `pyproject.toml` and `src/tgtui/__init__.py` (`__version__` is sent to Telegram as `app_version`). Always bump before reinstalling: **uv caches built wheels by version**, so `uv tool install --force` without a bump silently ships the previous build (this caused a real production bug — see git log for `0.2.0`).
 
