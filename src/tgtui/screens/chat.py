@@ -77,6 +77,49 @@ class ChatList(ListView):
     ]
 
 
+def _render_header(item: MessageItem, boundary: int | None = None) -> Text:
+    when = item.date.astimezone().strftime("%H:%M") if item.date else ""
+    style = "bold green" if item.out else "bold cyan"
+    # Plain Text: a sender name containing [bold] must never become markup.
+    text = Text.assemble((item.sender, style), (f"  {when}", "dim"))
+    if item.out:
+        # ✓ = sent; ✓✓ only on the LAST seen message — seeing message N
+        # implies everything before it was seen, so older marks are noise.
+        if item.id == boundary:
+            text.append("  ✓✓", style="dim green")
+        elif not item.read:
+            text.append("  ✓", style="dim green")
+    if item.edited:
+        text.append("  (edited)", style="dim italic")
+    return text
+
+
+class MessageBlock(Vertical):
+    """One message, rendered as two widgets: the `sender  14:02  ✓✓` header
+    and the body.
+
+    They are deliberately separate. Textual's double-click selects the whole
+    widget it lands on (`Widget._on_click`, `chain == 2`), so a single widget
+    holding both would hand you the sender name, the timestamp and the read
+    marks every time you tried to grab the text.
+    """
+
+    def __init__(self, item: MessageItem, boundary: int | None = None) -> None:
+        super().__init__(classes="msg out" if item.out else "msg")
+        self._header = Static(_render_header(item, boundary), classes="msg-header")
+        # Message bodies are appended as plain Text: a chat message containing
+        # [bold] or ANSI escapes must never become terminal formatting.
+        self._body = Static(Text(item.text), classes="msg-body")
+
+    def compose(self) -> ComposeResult:
+        yield self._header
+        yield self._body
+
+    def update(self, item: MessageItem, boundary: int | None = None) -> None:
+        self._header.update(_render_header(item, boundary))
+        self._body.update(Text(item.text))
+
+
 class MessagePane(VerticalScroll):
     """Message scroller that announces when the user reaches the top
     (backfill older history) or the bottom (hide the new-message pill)."""
@@ -413,10 +456,7 @@ class ChatScreen(Screen):
             for item in older:
                 if item.id in self._msg_widgets:
                     continue
-                widget = Static(
-                    self._render_message(item, self._boundary),
-                    classes="msg out" if item.out else "msg",
-                )
+                widget = MessageBlock(item, self._boundary)
                 self._msg_widgets[item.id] = widget
                 self._msg_items[item.id] = item
                 widgets.append(widget)
@@ -442,32 +482,10 @@ class ChatScreen(Screen):
 
     # -- Messages ------------------------------------------------------------
 
-    def _render_message(self, item: MessageItem, boundary: int | None = None) -> Text:
-        when = item.date.astimezone().strftime("%H:%M") if item.date else ""
-        style = "bold green" if item.out else "bold cyan"
-        # Message bodies are appended as plain Text: a chat message containing
-        # [bold] or ANSI escapes must never become terminal formatting.
-        text = Text.assemble((item.sender, style), (f"  {when}", "dim"))
-        if item.out:
-            # ✓ = sent; ✓✓ only on the LAST seen message — seeing message N
-            # implies everything before it was seen, so older marks are noise.
-            if item.id == boundary:
-                text.append("  ✓✓", style="dim green")
-            elif not item.read:
-                text.append("  ✓", style="dim green")
-        if item.edited:
-            text.append("  (edited)", style="dim italic")
-        text.append("\n")
-        text.append(item.text)
-        return text
-
     def _append_message(self, item: MessageItem) -> None:
         if item.id in self._msg_widgets:
             return
-        widget = Static(
-            self._render_message(item, self._boundary),
-            classes="msg out" if item.out else "msg",
-        )
+        widget = MessageBlock(item, self._boundary)
         self._msg_widgets[item.id] = widget
         self._msg_items[item.id] = item
         self.query_one("#messages", VerticalScroll).mount(widget)
@@ -535,9 +553,7 @@ class ChatScreen(Screen):
         self._boundary = max(read_ids) if read_ids else None
         for msg_id, item in self._msg_items.items():
             if item.out:
-                self._msg_widgets[msg_id].update(
-                    self._render_message(item, self._boundary)
-                )
+                self._msg_widgets[msg_id].update(item, self._boundary)
 
     def on_chat_screen_typing(self, event: Typing) -> None:
         old = self._typing.pop(event.chat_id, None)
@@ -597,7 +613,10 @@ class ChatScreen(Screen):
         item = event.item
         widget = self._msg_widgets.get(item.id)
         if widget is not None and item.chat_id == self.current_chat_id:
-            widget.update(self._render_message(item))
+            # Keep _msg_items in step: _update_read_marks re-renders from it,
+            # and a stale entry would put the pre-edit text back on screen.
+            self._msg_items[item.id] = item
+            widget.update(item, self._boundary)
         chat = self._find_chat(item.chat_id)
         if chat is not None and item.id == chat.last_message_id:
             chat.last_message = item.text.replace("\n", " ")
