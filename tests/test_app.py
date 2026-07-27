@@ -189,6 +189,45 @@ async def test_left_with_text_stays_in_composer():
         assert app.focused.value == "hi"
 
 
+async def test_word_delete_keys_delete_the_word_behind_the_cursor():
+    """Textual binds ctrl+backspace and alt+backspace to delete_right_word —
+    forward, the opposite of every other editor. Terminals that deliver these
+    keys distinctly must not eat the word ahead of the cursor."""
+    from tgtui.screens.chat import Composer
+
+    for key in ("ctrl+backspace", "alt+backspace", "ctrl+w"):
+        app = _chat_host()
+        async with app.run_test() as pilot:
+            await _open_first_chat(pilot)
+            composer = app.screen.query_one("#composer", Composer)
+            composer.value = "alpha beta gamma"
+            composer.cursor_position = len(composer.value)
+            await pilot.press(key)
+            await pilot.pause()
+            assert composer.value == "alpha beta ", f"{key} deleted the wrong side"
+
+
+async def test_half_typed_message_survives_a_trip_to_the_sidebar():
+    """Textual selects the whole value on focus, so coming back to a composer
+    holding text would arm the next keystroke to wipe it."""
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("s", "a", "l", "u", "t")
+        composer = app.screen.query_one("#composer", Composer)
+        assert composer.value == "salut"
+        await pilot.press("escape")  # back to the chat list
+        await pilot.pause()
+        await pilot.press("enter")  # reopen the same chat
+        await pilot.pause()
+        assert composer.has_focus
+        await pilot.press("!")
+        await pilot.pause()
+        assert composer.value == "salut!", "focus wiped the half-typed message"
+
+
 async def test_home_end_in_empty_composer_scroll_chat():
     from tgtui.screens.chat import Composer
 
