@@ -320,10 +320,28 @@ async def test_read_marks_upgrade_to_seen():
         )
         screen.post_message(ChatScreen.Incoming(sent))
         await pilot.pause()
-        assert "✓✓" not in str(screen._msg_widgets[50].render())
+        # Read marks live in the header widget, not the body — a message is
+        # two widgets so a double-click can grab the text on its own.
+        header = screen._msg_widgets[50].query_one(".msg-header", Static)
+        assert "✓✓" not in str(header.render())
         screen.post_message(ChatScreen.ReadMark(chat_id=1, max_id=50))
         await pilot.pause()
-        assert "✓✓" in str(screen._msg_widgets[50].render())
+        assert "✓✓" in str(header.render())
+
+
+async def test_message_header_and_body_live_in_separate_widgets():
+    """Textual's double-click selects the whole widget it lands on, so the
+    sender line must not share a widget with the message text — otherwise
+    grabbing the text always drags the pseudo and timestamp along."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        block = app.screen._msg_widgets[100]
+        header = str(block.query_one(".msg-header", Static).render())
+        body = str(block.query_one(".msg-body", Static).render())
+        assert "Alice" in header
+        assert body.strip() == "hello"
+        assert "Alice" not in body
 
 
 async def test_typing_hint_shows_in_header_and_clears_on_message():
