@@ -90,6 +90,7 @@ class FakeService:
     def __init__(self):
         self.on_message = None
         self.on_edit = None
+        self.sent = []  # (chat_id, text, reply_to) per send
 
     async def fetch_dialogs(self, limit=60):
         from tgtui.models import ChatItem
@@ -123,9 +124,10 @@ class FakeService:
             ]
         return []
 
-    async def send(self, chat_id, text):
+    async def send(self, chat_id, text, reply_to=None):
         from tgtui.models import MessageItem
 
+        self.sent.append((chat_id, text, reply_to))
         return MessageItem(
             id=99, chat_id=chat_id, sender="You", text=text, date=None, out=True
         )
@@ -342,6 +344,164 @@ async def test_message_header_and_body_live_in_separate_widgets():
         assert "Alice" in header
         assert body.strip() == "hello"
         assert "Alice" not in body
+
+
+async def _arm_reply_to_newest(pilot):
+    """Up picks the newest message, Right answers it."""
+    await pilot.press("up")
+    await pilot.pause()
+    await pilot.press("right")
+    await pilot.pause()
+
+
+async def test_up_in_empty_composer_selects_the_newest_message():
+    from tgtui.screens.chat import MessagePane
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("up")
+        await pilot.pause()
+        screen = app.screen
+        assert screen._selected_id == 100
+        assert screen._msg_widgets[100].has_class("selected")
+        assert isinstance(app.focused, MessagePane)
+
+
+async def test_up_with_text_leaves_the_composer_alone():
+    """Only an empty composer hands Up to the message pane — otherwise Up is
+    the Input's own business."""
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("h", "i", "up")
+        await pilot.pause()
+        assert isinstance(app.focused, Composer)
+        assert app.focused.value == "hi"
+        assert app.screen._selected_id is None
+
+
+async def test_up_down_walk_the_selection_and_stop_at_both_ends():
+    from tgtui.models import MessageItem
+    from tgtui.screens.chat import ChatScreen
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        screen = app.screen
+        screen.post_message(
+            ChatScreen.Incoming(
+                MessageItem(id=101, chat_id=1, sender="Alice", text="also", date=None)
+            )
+        )
+        await pilot.pause()
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_id == 101  # newest first
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_id == 100
+        assert not screen._msg_widgets[101].has_class("selected")
+        await pilot.press("up")  # the oldest message is a wall, not a wrap
+        await pilot.pause()
+        assert screen._selected_id == 100
+        await pilot.press("down")
+        await pilot.pause()
+        assert screen._selected_id == 101
+        await pilot.press("down")  # and so is the newest
+        await pilot.pause()
+        assert screen._selected_id == 101
+
+
+async def test_right_arms_the_reply_and_hands_focus_back():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _arm_reply_to_newest(pilot)
+        screen = app.screen
+        assert screen._reply_to_id == 100
+        assert screen._msg_widgets[100].has_class("replying")
+        # The cursor is gone, the border stays — that's the armed state.
+        assert screen._selected_id is None
+        assert not screen._msg_widgets[100].has_class("selected")
+        assert isinstance(app.focused, Composer)
+
+
+async def test_enter_sends_as_a_reply_then_disarms():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _arm_reply_to_newest(pilot)
+        await pilot.press("y", "o", "enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert app.service.sent == [(1, "yo", 100)]
+        assert app.screen._reply_to_id is None
+        assert not app.screen._msg_widgets[100].has_class("replying")
+
+
+async def test_send_without_a_reply_carries_no_target():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("y", "o", "enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert app.service.sent == [(1, "yo", None)]
+
+
+async def test_escape_in_selection_mode_returns_to_the_composer_unarmed():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await pilot.press("up")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(app.focused, Composer)
+        assert screen._selected_id is None
+        assert screen._reply_to_id is None
+        assert not screen._msg_widgets[100].has_class("selected")
+
+
+async def test_escape_disarms_the_reply_before_it_leaves_the_chat():
+    """Escape is the screen-wide 'back to the chat list' key; a live reply
+    shadows it for exactly one press."""
+    from tgtui.screens.chat import ChatList, Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _arm_reply_to_newest(pilot)
+        await pilot.press("escape")
+        await pilot.pause()
+        screen = app.screen
+        assert screen._reply_to_id is None
+        assert not screen._msg_widgets[100].has_class("replying")
+        assert isinstance(app.focused, Composer)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.focused, ChatList)
+
+
+async def test_opening_another_chat_drops_the_armed_reply():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _arm_reply_to_newest(pilot)
+        await pilot.press("left")  # empty composer: still straight to the list
+        await pilot.pause()
+        await pilot.press("down", "enter")  # open Bob
+        await pilot.pause()
+        assert app.screen.current_chat_id == 2
+        assert app.screen._reply_to_id is None
 
 
 async def test_typing_hint_shows_in_header_and_clears_on_message():

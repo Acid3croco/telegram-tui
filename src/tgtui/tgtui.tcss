@@ -104,6 +104,10 @@
     margin-top: 1;
     width: 100%;
     height: auto;
+    /* The reply gutter is reserved on every message, blank until it is needed,
+       so arming a reply lights a column up instead of growing the message and
+       shoving the rest of the conversation down. */
+    border-left: blank;
 }
 
 .msg-header, .msg-body {
@@ -113,6 +117,18 @@
 
 .msg.out {
     color: $text;
+}
+
+/* Where the Up/Down cursor sits while you pick a message to answer. */
+.msg.selected {
+    background: $primary 25%;
+}
+
+/* The message the next Enter replies to. It survives the return to the
+   composer, so it is the only reminder that Enter will not start a fresh
+   message — hence a colour of its own rather than the selection tint. */
+.msg.replying {
+    border-left: thick $accent;
 }
 
 /* -- Ctrl+K search palette ----------------------------------------------- */
