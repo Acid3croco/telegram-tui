@@ -52,6 +52,11 @@ tgtui
 | `Esc` | anywhere | back to the chat list |
 | `←` | empty composer | back to the chat list |
 | `→` | chat list | open the selected chat |
+| `↑` | empty composer | pick a message to reply to |
+| `↑`/`↓` | picking a message | walk the conversation |
+| `→` | picking a message | reply to it — back to the composer, message outlined |
+| `Esc` | picking a message | back to the composer, nothing armed |
+| `Esc` | composer, reply armed | cancel the reply |
 | `PgUp`/`PgDn` | in a chat | scroll messages (focus stays in the composer) |
 | `Home`/`End` | empty composer | jump to the top (loads older) / bottom of the chat |
 | `Ctrl+K` | anywhere | search palette: jump to any chat, contact or @username |
@@ -64,6 +69,10 @@ sidebar. Your outgoing messages show `✓` (sent) and `✓✓` (seen) — Telegr
 exposes no separate "delivered" state. When the other side is typing,
 recording or uploading, a hint appears above the composer and replaces the
 chat's preview in the sidebar.
+
+To answer a specific message, press `↑` on an empty composer, walk to it with
+`↑`/`↓` and press `→`. The message stays outlined while you type, so you can
+always see what your next `Enter` is answering.
 
 ## Security notes
 

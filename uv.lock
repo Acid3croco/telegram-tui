@@ -232,7 +232,7 @@ wheels = [
 
 [[package]]
 name = "tgtui"
-version = "0.6.3"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "platformdirs" },

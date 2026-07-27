@@ -248,8 +248,14 @@ class TelegramService:
         messages.reverse()  # iter_messages yields newest first
         return messages
 
-    async def send(self, chat_id: int, text: str) -> MessageItem:
-        message = await self.client.send_message(chat_id, text, parse_mode=None)
+    async def send(
+        self, chat_id: int, text: str, reply_to: int | None = None
+    ) -> MessageItem:
+        """reply_to is a bare message id — Telethon puts it straight in the
+        request, so answering a message costs no extra round trip."""
+        message = await self.client.send_message(
+            chat_id, text, parse_mode=None, reply_to=reply_to
+        )
         return await self._to_item(message, allow_fetch=True)
 
     async def mark_read(self, chat_id: int) -> None:

@@ -23,7 +23,7 @@ Releases: push a `v*` tag → `.github/workflows/release.yml` builds the sdist +
 Three layers, one asyncio loop:
 
 - **`service.py` (TelegramService)** — owns the Telethon client. The ONLY file that touches Telethon objects. Translates everything into the plain dataclasses in `models.py` (`ChatItem`, `MessageItem`) and exposes callbacks (`on_message`, `on_edit`, `on_read`, `on_typing`) that the UI assigns.
-- **`screens/`** — Textual UI. `onboarding.py` is a step state machine (Telegram auth errors are transitions, never crashes). `chat.py` is the main screen and holds the client-side cache: dialog list, unread counts, message widgets, read-mark boundary, typing timers. Telethon keeps no chat database, so this cache IS the client. `search.py` is the Ctrl+K palette (tdesktop-style word-prefix matching, accent-folded).
+- **`screens/`** — Textual UI. `onboarding.py` is a step state machine (Telegram auth errors are transitions, never crashes). `chat.py` is the main screen and holds the client-side cache: dialog list, unread counts, message widgets, read-mark boundary, typing timers, the message-selection cursor and the armed reply target. Telethon keeps no chat database, so this cache IS the client. `search.py` is the Ctrl+K palette (tdesktop-style word-prefix matching, accent-folded).
 - **`app.py`** — entrypoint, wiring, logging, guaranteed `service.disconnect()` in a `finally`.
 
 Event flow: Telethon handler (in service) → plain-model callback → `screen.post_message(...)` → `on_chat_screen_*` handler. Handlers on the Telethon side must stay tiny and cache-only.
@@ -36,6 +36,8 @@ Event flow: Telethon handler (in service) → plain-model callback → `screen.p
 - **Telethon RPCs that gate the UI get `asyncio.wait_for` timeouts** (`CONNECT_TIMEOUT`/`RPC_TIMEOUT`) — Telethon has none of its own and a wedged request means an unexplained frozen UI.
 - **The session file is a credential** (full account access, no 2FA re-prompt): XDG data dir, 0600, flock single-instance guard in `_acquire_lock`. Config is saved only after Telegram validates credentials (at send_code), never at connect (connect succeeds with garbage creds).
 - **Sidebar selection resolves by `ChatRow.chat_id`, never by list index** — index↔`self.chats` coupling desyncs under concurrent updates.
+- **Escape is layered and the innermost layer wins**: in the composer it cancels an armed reply (and only while one is armed), in message-selection mode it drops back to the composer, otherwise the screen binding goes to the chat list. This rests on Textual's dispatch order — a widget's `_on_key` runs before that widget's own BINDINGS, and widget BINDINGS beat Screen BINDINGS (which is also why the screen's `ctrl+k` needs `priority=True`). Change the layering and you silently break one of the three.
+- **The message-selection cursor and the reply target are cleared on every chat switch** (`_load_history`) — both are message ids scoped to the open chat, and a stale one would answer into the wrong conversation.
 - **Live messages arriving during a history fetch are buffered** (`_live_buffer`) and flushed after the batch, else they render above older history.
 
 ## Testing

@@ -24,6 +24,11 @@ from ..models import ChatItem, MessageItem, PeerStatus
 
 SIDEBAR_PREVIEW_LEN = 34
 
+# Marks on a MessageBlock: where the Up/Down cursor sits, and which message
+# the next Enter will answer. Styled in tgtui.tcss.
+SELECTED_CLASS = "selected"
+REPLYING_CLASS = "replying"
+
 
 def _relative_time(when: datetime) -> str:
     when = when.astimezone()
@@ -122,7 +127,18 @@ class MessageBlock(Vertical):
 
 class MessagePane(VerticalScroll):
     """Message scroller that announces when the user reaches the top
-    (backfill older history) or the bottom (hide the new-message pill)."""
+    (backfill older history) or the bottom (hide the new-message pill).
+
+    It also holds focus during message selection. The cursor itself lives on
+    the screen, which owns the message widgets — hence the `screen.` actions.
+    """
+
+    BINDINGS = [
+        Binding("up", "screen.move_selection(-1)", "Older", show=False),
+        Binding("down", "screen.move_selection(1)", "Newer", show=False),
+        Binding("right", "screen.reply_to_selection", "Reply", show=False),
+        Binding("escape", "screen.cancel_selection", "Back", show=False),
+    ]
 
     class NearTop(Message):
         pass
@@ -145,7 +161,8 @@ class MessagePane(VerticalScroll):
 class Composer(Input):
     """The message input. When empty, navigation keys act on the chat
     instead of the (nonexistent) text: Left returns to the chat list,
-    Home/End jump to the top/bottom of the conversation."""
+    Up starts picking a message to reply to, Home/End jump to the
+    top/bottom of the conversation."""
 
     BINDINGS = [
         # Textual binds both of these to delete_right_word — forward deletion,
@@ -161,6 +178,10 @@ class Composer(Input):
         # and back would leave a half-typed message selected, and the next
         # keystroke would silently replace all of it.
         super().__init__(select_on_focus=False, **kwargs)
+        # Set by the screen. Escape is already the screen-wide "back to the
+        # chat list" key; cancelling a reply has to shadow it, but only for as
+        # long as there is a reply to cancel.
+        self.reply_armed = False
 
     class FocusSidebar(Message):
         pass
@@ -170,12 +191,25 @@ class Composer(Input):
             super().__init__()
             self.to_end = to_end
 
+    class SelectMessages(Message):
+        pass
+
+    class DisarmReply(Message):
+        pass
+
     async def _on_key(self, event: events.Key) -> None:
-        if not self.value and event.key in ("left", "home", "end"):
+        if event.key == "escape" and self.reply_armed:
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.DisarmReply())
+            return
+        if not self.value and event.key in ("left", "up", "home", "end"):
             event.stop()
             event.prevent_default()
             if event.key == "left":
                 self.post_message(self.FocusSidebar())
+            elif event.key == "up":
+                self.post_message(self.SelectMessages())
             else:
                 self.post_message(self.ScrollRequest(to_end=event.key == "end"))
             return
@@ -240,6 +274,10 @@ class ChatScreen(Screen):
         self._statuses: dict[int, PeerStatus] = {}
         # Id of the newest outgoing message the peer has seen (✓✓ position).
         self._boundary: int | None = None
+        # Message-selection cursor (None = not selecting) and the message the
+        # next Enter will answer (None = a plain message).
+        self._selected_id: int | None = None
+        self._reply_to_id: int | None = None
         self._backfilling = False
         self._history_exhausted: set[int] = set()  # chats with no older msgs
 
@@ -386,6 +424,10 @@ class ChatScreen(Screen):
     async def _load_history(self, chat_id: int) -> None:
         container = self.query_one("#messages", VerticalScroll)
         await container.remove_children()
+        # Both point at widgets of the chat being left; an armed reply carried
+        # across would answer a message id that belongs to another chat.
+        self._select_message(None)
+        self._arm_reply(None)
         self._msg_widgets.clear()
         self._msg_items.clear()
         self._boundary = None
@@ -632,11 +674,13 @@ class ChatScreen(Screen):
             self.notify("Select a chat first (Esc, then Enter on a chat).")
             return
         event.input.value = ""
-        self.run_worker(self._send(self.current_chat_id, text), group="send")
+        reply_to = self._reply_to_id
+        self._arm_reply(None)
+        self.run_worker(self._send(self.current_chat_id, text, reply_to), group="send")
 
-    async def _send(self, chat_id: int, text: str) -> None:
+    async def _send(self, chat_id: int, text: str, reply_to: int | None = None) -> None:
         try:
-            item = await self.app.service.send(chat_id, text)
+            item = await self.app.service.send(chat_id, text, reply_to=reply_to)
         except SlowModeWaitError as exc:
             self.notify(
                 f"Slow mode — you can send again in {exc.seconds}s.",
@@ -667,6 +711,67 @@ class ChatScreen(Screen):
         if not composer.value:  # don't clobber text typed since the failure
             composer.value = text
             composer.cursor_position = len(text)
+
+    # -- Selecting a message to reply to -------------------------------------
+
+    def on_composer_select_messages(self, event: Composer.SelectMessages) -> None:
+        if not self._msg_items:
+            return
+        self._select_message(max(self._msg_items))
+        self.query_one("#messages", MessagePane).focus()
+
+    def on_composer_disarm_reply(self, event: Composer.DisarmReply) -> None:
+        self._arm_reply(None)
+
+    def _select_message(self, msg_id: int | None) -> None:
+        pane = self.query_one("#messages", MessagePane)
+        previous = self._msg_widgets.get(self._selected_id)
+        if previous is not None:
+            previous.remove_class(SELECTED_CLASS)
+        self._selected_id = msg_id
+        widget = self._msg_widgets.get(msg_id)
+        if widget is not None:
+            widget.add_class(SELECTED_CLASS)
+            pane.scroll_to_widget(widget, animate=False)
+
+    def _arm_reply(self, msg_id: int | None) -> None:
+        """The border on the target is the only thing telling the user that
+        their next Enter answers a message instead of starting a new one."""
+        previous = self._msg_widgets.get(self._reply_to_id)
+        if previous is not None:
+            previous.remove_class(REPLYING_CLASS)
+        self._reply_to_id = msg_id
+        self.query_one("#composer", Composer).reply_armed = msg_id is not None
+        widget = self._msg_widgets.get(msg_id)
+        if widget is not None:
+            widget.add_class(REPLYING_CLASS)
+
+    def action_move_selection(self, delta: int) -> None:
+        """Walk the conversation, oldest and newest being walls rather than
+        wrap-arounds. Without a cursor the pane was merely tabbed into, so the
+        arrows keep their usual scrolling job."""
+        if self._selected_id is None:
+            self.query_one("#messages", MessagePane).scroll_relative(
+                y=delta, animate=False
+            )
+            return
+        order = sorted(self._msg_items)
+        index = order.index(self._selected_id) + delta
+        self._select_message(order[max(0, min(len(order) - 1, index))])
+
+    def action_reply_to_selection(self) -> None:
+        if self._selected_id is None:
+            return
+        self._arm_reply(self._selected_id)
+        self._select_message(None)
+        self.query_one("#composer", Composer).focus()
+
+    def action_cancel_selection(self) -> None:
+        if self._selected_id is None:
+            self.action_focus_chats()  # pane tabbed into: Esc still means "out"
+            return
+        self._select_message(None)
+        self.query_one("#composer", Composer).focus()
 
     # -- Actions -------------------------------------------------------------
 
