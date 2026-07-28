@@ -84,6 +84,29 @@ async def test_escape_steps_back():
         assert app.screen._step == "api_id"
 
 
+def _bob_history():
+    """A conversation longer than one page, with replies in it.
+
+    Chat 1 is two hand-fed messages and stays that way — the backfill tests
+    pin its exact pages — so quotes, jumps and both-directions loading need a
+    chat with a real past to walk into.
+    """
+    from tgtui.models import MessageItem
+
+    messages = [
+        MessageItem(id=i, chat_id=2, sender="Bob", text=f"msg {i}", date=None)
+        for i in range(1, 61)
+    ]
+    by_id = {m.id: m for m in messages}
+    by_id[54].reply_to_id = 40  # the sender quoted an excerpt of it...
+    by_id[54].reply_to_text = "an excerpt"  # ...which rides in the reply header
+    by_id[56].reply_to_id = 5  # original pages away: one grouped lookup
+    by_id[57].reply_to_id = 999  # no such message: the quote can't be resolved
+    by_id[59].reply_to_id = 58  # original on the same page: free
+    by_id[60].reply_to_id = 30  # same page again, with room to centre on
+    return messages
+
+
 class FakeService:
     """Stands in for TelegramService so ChatScreen is testable offline."""
 
@@ -92,6 +115,11 @@ class FakeService:
         self.on_edit = None
         self.sent = []  # (chat_id, text, reply_to) per send
         self.edited = []  # (chat_id, message_id, text) per edit
+        # (chat_id, limit, offset_id, add_offset) per history page, and the id
+        # list of each grouped message lookup — the network budget, recorded.
+        self.history_calls = []
+        self.id_lookups = []
+        self._bob = _bob_history()
 
     async def fetch_dialogs(self, limit=60):
         from tgtui.models import ChatItem
@@ -108,22 +136,45 @@ class FakeService:
             return [ChatItem(id=3, title="Carol", username="carol_x")]
         return []
 
-    async def fetch_history(self, chat_id, limit=50, offset_id=0):
+    async def fetch_history(self, chat_id, limit=50, offset_id=0, add_offset=0):
+        from dataclasses import replace
+
         from tgtui.models import MessageItem
 
-        if offset_id == 0:
-            return [
-                MessageItem(
-                    id=100, chat_id=chat_id, sender="Alice", text="hello", date=None
-                )
-            ]
-        if offset_id == 100:
-            return [
-                MessageItem(
-                    id=99, chat_id=chat_id, sender="Alice", text="older", date=None
-                )
-            ]
-        return []
+        self.history_calls.append((chat_id, limit, offset_id, add_offset))
+        if chat_id != 2:
+            if offset_id == 0:
+                return [
+                    MessageItem(
+                        id=100, chat_id=chat_id, sender="Alice", text="hello", date=None
+                    )
+                ]
+            if offset_id == 100:
+                return [
+                    MessageItem(
+                        id=99, chat_id=chat_id, sender="Alice", text="older", date=None
+                    )
+                ]
+            return []
+        # Bob is served the way Telegram serves history: a newest-first list,
+        # a window opening just after offset_id, and add_offset sliding that
+        # opening further into the past — so a negative one walks back towards
+        # the present, and running off the top clamps instead of failing.
+        newest_first = sorted(self._bob, key=lambda m: m.id, reverse=True)
+        start = 0
+        if offset_id:
+            start = next(i for i, m in enumerate(newest_first) if m.id == offset_id) + 1
+        start = max(0, start + add_offset)
+        # Fresh copies: the screen fills a quote in on the item it is handed,
+        # and a shared object would make the second read look like a cache.
+        return [replace(m) for m in reversed(newest_first[start : start + limit])]
+
+    async def fetch_messages(self, chat_id, ids):
+        from dataclasses import replace
+
+        self.id_lookups.append(list(ids))
+        wanted = set(ids)
+        return {m.id: replace(m) for m in self._bob if m.id in wanted}
 
     async def send(self, chat_id, text, reply_to=None):
         from tgtui.models import MessageItem
@@ -160,11 +211,20 @@ class FakeService:
 
 
 def _chat_host():
+    from pathlib import Path
+
+    import tgtui
     from textual.app import App
 
     from tgtui.screens.chat import ChatScreen
 
     class Host(App):
+        # The real app's stylesheet. Without it every message block collapses
+        # to nothing — a Vertical defaults to `height: 1fr`, and it is `.msg`
+        # that makes it `auto` — so nothing could be said about where the
+        # message pane actually scrolled to.
+        CSS_PATH = Path(tgtui.__file__).parent / "tgtui.tcss"
+
         def __init__(self):
             super().__init__()
             self.service = FakeService()
@@ -638,6 +698,249 @@ async def test_arming_a_reply_and_an_edit_cancel_each_other():
         assert screen._editing_id == 101
         assert screen._reply_to_id is None
         assert not screen._msg_widgets[101].has_class("replying")
+
+
+async def _open_bob(pilot):
+    """Bob is the chat with a real history behind it (see _bob_history)."""
+    await pilot.pause()
+    await pilot.press("down", "enter")
+    await pilot.pause()
+    await pilot.pause()
+
+
+def _quote_text(screen, msg_id):
+    block = screen._msg_widgets[msg_id]
+    assert block.quote is not None, f"message {msg_id} rendered no quote"
+    return str(block.quote.render())
+
+
+async def test_a_reply_renders_the_quoted_original_above_it():
+    """The message being answered is drawn inside the reply's own block, so
+    the gap between messages stays above the quote and nothing separates the
+    quote from the answer."""
+    from textual.widgets import Static
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        block = screen._msg_widgets[59]
+        quoted = _quote_text(screen, 59)
+        assert "Bob" in quoted  # the original's author
+        assert "msg 58" in quoted  # the original's text
+        # And it really is above the reply, in the same block.
+        children = list(block.query(Static))
+        assert children[0] is block.quote
+        assert "msg 59" in str(block.query_one(".msg-body", Static).render())
+
+
+async def test_a_message_that_is_not_a_reply_carries_no_quote():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        assert app.screen._msg_widgets[58].quote is None
+
+
+async def test_a_reply_whose_original_is_gone_says_so():
+    """Dropping the quote would make the reply look like it answers nothing;
+    the placeholder is the honest rendering."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        assert "message unavailable" in _quote_text(app.screen, 57)
+
+
+async def test_an_excerpt_quote_keeps_its_text_and_still_names_the_author():
+    """A sender who quotes part of a message puts that excerpt in the reply
+    header, where it costs nothing — but the header never says who wrote the
+    original, so a half-filled quote still needs resolving."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        quoted = _quote_text(app.screen, 54)
+        assert "Bob" in quoted  # the author, resolved from the page
+        assert "an excerpt" in quoted  # what the sender actually quoted
+        assert "msg 40" not in quoted  # not the whole original
+
+
+async def test_a_page_of_quotes_costs_one_grouped_request():
+    """Originals already on the page are free; the rest are looked up
+    together, so a page of replies is one extra round trip, not one each."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        # 58 was on the same page as the reply quoting it — never asked for.
+        assert app.service.id_lookups == [[5, 999]]
+
+
+async def test_the_quote_is_its_own_selection_stop():
+    """A reply is two stops: the quote it carries, then the reply itself."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_row == (60, "message")
+        assert screen._msg_widgets[60].has_class("selected")
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_row == (60, "quote")
+        # The cursor is on the quote alone, not on the block carrying it.
+        assert screen._msg_widgets[60].quote.has_class("selected")
+        assert not screen._msg_widgets[60].has_class("selected")
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_row == (59, "message")
+        await pilot.press("down", "down")
+        await pilot.pause()
+        assert screen._selected_row == (60, "message")
+
+
+async def test_right_on_a_quote_answers_the_message_carrying_it():
+    """The quote is part of how a reply is drawn, not a message of its own —
+    so every key but Enter treats the two rows alike."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        await pilot.press("up", "up")  # the newest message, then its quote
+        await pilot.pause()
+        assert app.screen._selected_row == (60, "quote")
+        await pilot.press("right")
+        await pilot.pause()
+        assert app.screen._reply_to_id == 60
+
+
+def _assert_centred(screen, msg_id):
+    """The point of a jump is the context around the message, so it lands in
+    the middle of the pane rather than against an edge."""
+    from tgtui.screens.chat import MessagePane
+
+    pane = screen.query_one("#messages", MessagePane)
+    middle = screen._msg_widgets[msg_id].virtual_region.center[1] - pane.scroll_y
+    assert abs(middle - pane.scrollable_content_region.height / 2) <= 2
+
+
+# Rows from the newest upwards: 60 and its quote, 59 and its quote, 58, 57
+# and its quote, 56 — whose quote is the one pointing off the loaded page.
+_UPS_TO_THE_OFF_PAGE_QUOTE = ["up"] * 9
+
+
+async def test_a_jump_flashes_the_message_it_landed_on():
+    """The glow is asserted before yielding to the loop: `pilot.press` waits
+    for every pending message, so going through it would only ever show the
+    fade already finished. The colour is asserted through the resolved style
+    rather than the class name — a class that no rule matches would still be
+    present, which is exactly how an earlier flash rendered nothing at all."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        pages = len(app.service.history_calls)
+        await pilot.press("up", "up")  # the newest message, then its quote
+        await pilot.pause()
+        assert screen._selected_row == (60, "quote")
+        screen.action_jump_to_original()
+        assert screen._flashing_id == 30
+        landed = screen._msg_widgets[30]
+        assert landed.has_class("flash-out")
+        assert landed.styles.background.a > 0
+        # Message 30 was already on screen — a jump inside the page is free.
+        assert len(app.service.history_calls) == pages
+
+
+async def test_enter_on_a_quote_centres_the_original_and_the_glow_clears():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        await pilot.press("up", "up", "enter")
+        await pilot.pause()
+        _assert_centred(screen, 30)
+        # The press outlasts the fade, so this is the far end of it: the
+        # message is back to whatever the stylesheet says it should be.
+        assert screen._flashing_id is None
+        assert screen._msg_widgets[30].styles.background_tint.a == 0
+
+
+async def test_enter_on_a_quote_loads_an_original_that_is_off_the_page():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        assert 5 not in screen._msg_widgets  # message 56's original
+        await pilot.press(*_UPS_TO_THE_OFF_PAGE_QUOTE)
+        await pilot.pause()
+        assert screen._selected_row == (56, "quote")
+        await pilot.press("enter")
+        for _ in range(4):
+            await pilot.pause()
+        # A window was fetched AROUND the target, not merely before it.
+        assert (2, 50, 5, -25) in app.service.history_calls
+        assert 5 in screen._msg_widgets
+        _assert_centred(screen, 5)
+
+
+async def test_enter_on_a_message_row_jumps_nowhere():
+    """Only a quote has an original to go to."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        await pilot.press("up")  # the newest message's own row
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen._flashing_id is None
+        assert app.screen._at_live_edge
+
+
+async def test_scrolling_down_after_a_jump_loads_newer_messages():
+    """A jump strands the reader mid-history; the way back to the present is
+    the bottom edge, one page per gesture."""
+    from tgtui.screens.chat import MessagePane
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        await pilot.press(*_UPS_TO_THE_OFF_PAGE_QUOTE, "enter")
+        for _ in range(4):
+            await pilot.pause()
+        assert not screen._at_live_edge
+        assert max(screen._msg_items) == 29  # the jump window ends in the past
+        pane = screen.query_one("#messages", MessagePane)
+        offset = pane.scroll_y
+        screen.post_message(MessagePane.AtBottom())
+        for _ in range(3):
+            await pilot.pause()
+        assert max(screen._msg_items) == 60  # newer history arrived
+        assert pane.scroll_y == offset  # and the view did not move under it
+        # A second gesture finds nothing above: the pane is back at the
+        # present and the bottom edge goes quiet.
+        screen.post_message(MessagePane.AtBottom())
+        for _ in range(3):
+            await pilot.pause()
+        assert screen._at_live_edge
+        assert max(screen._msg_items) == 60
+
+
+async def test_an_ordinary_chat_never_asks_for_newer_messages():
+    """_load_history ends on a scroll_end, which announces the bottom on every
+    single chat open — the live-edge flag is what stops that being an RPC."""
+    from tgtui.screens.chat import MessagePane
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        screen = app.screen
+        assert screen._at_live_edge
+        pages = len(app.service.history_calls)
+        screen.post_message(MessagePane.AtBottom())
+        await pilot.pause()
+        await pilot.pause()
+        assert len(app.service.history_calls) == pages, (
+            "a chat already at the newest message asked for newer ones"
+        )
 
 
 async def test_typing_hint_shows_in_header_and_clears_on_message():
