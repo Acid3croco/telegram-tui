@@ -91,6 +91,7 @@ class FakeService:
         self.on_message = None
         self.on_edit = None
         self.sent = []  # (chat_id, text, reply_to) per send
+        self.edited = []  # (chat_id, message_id, text) per edit
 
     async def fetch_dialogs(self, limit=60):
         from tgtui.models import ChatItem
@@ -130,6 +131,20 @@ class FakeService:
         self.sent.append((chat_id, text, reply_to))
         return MessageItem(
             id=99, chat_id=chat_id, sender="You", text=text, date=None, out=True
+        )
+
+    async def edit(self, chat_id, message_id, text):
+        from tgtui.models import MessageItem
+
+        self.edited.append((chat_id, message_id, text))
+        return MessageItem(
+            id=message_id,
+            chat_id=chat_id,
+            sender="You",
+            text=text,
+            date=None,
+            out=True,
+            edited=True,
         )
 
     async def catch_up(self):
@@ -502,6 +517,127 @@ async def test_opening_another_chat_drops_the_armed_reply():
         await pilot.pause()
         assert app.screen.current_chat_id == 2
         assert app.screen._reply_to_id is None
+
+
+async def _own_newest_message(pilot, text="mine"):
+    """FakeService history is all incoming — editing needs one of yours."""
+    from tgtui.models import MessageItem
+    from tgtui.screens.chat import ChatScreen
+
+    pilot.app.screen.post_message(
+        ChatScreen.Incoming(
+            MessageItem(id=101, chat_id=1, sender="You", text=text, date=None, out=True)
+        )
+    )
+    await pilot.pause()
+
+
+async def _edit_newest(pilot):
+    """Up picks the newest message, Left rewrites it."""
+    await pilot.press("up")
+    await pilot.pause()
+    await pilot.press("left")
+    await pilot.pause()
+
+
+async def test_left_on_your_own_message_opens_it_for_editing():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _own_newest_message(pilot, "typo heer")
+        await _edit_newest(pilot)
+        screen = app.screen
+        assert screen._editing_id == 101
+        assert screen._msg_widgets[101].has_class("editing")
+        # Cursor at the end: the point of editing is to fix the tail.
+        composer = screen.query_one("#composer", Composer)
+        assert composer.has_focus
+        assert composer.value == "typo heer"
+        assert composer.cursor_position == len("typo heer")
+        # The cursor is gone, the gutter mark stays — that's the armed state.
+        assert screen._selected_id is None
+
+
+async def test_left_on_someone_elses_message_does_nothing():
+    """Telegram would reject the edit, so the key never arms one."""
+    from tgtui.screens.chat import Composer, MessagePane
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _edit_newest(pilot)  # message 100 is Alice's
+        screen = app.screen
+        assert screen._editing_id is None
+        assert not screen._msg_widgets[100].has_class("editing")
+        assert screen._selected_id == 100  # selection stays put
+        assert isinstance(app.focused, MessagePane)
+        assert screen.query_one("#composer", Composer).value == ""
+
+
+async def test_enter_submits_the_edit_and_leaves_edit_mode():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _own_newest_message(pilot, "typo heer")
+        await _edit_newest(pilot)
+        await pilot.press("backspace", "backspace", "r", "e", "enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert app.service.edited == [(1, 101, "typo here")]
+        assert app.service.sent == []  # an edit is never a new message
+        screen = app.screen
+        assert screen._editing_id is None
+        assert not screen._msg_widgets[101].has_class("editing")
+        body = screen._msg_widgets[101].query_one(".msg-body", Static)
+        assert str(body.render()).strip() == "typo here"
+
+
+async def test_escape_while_editing_clears_the_composer_and_stays_in_it():
+    from tgtui.screens.chat import ChatList, Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _own_newest_message(pilot)
+        await _edit_newest(pilot)
+        await pilot.press("escape")
+        await pilot.pause()
+        screen = app.screen
+        composer = screen.query_one("#composer", Composer)
+        assert screen._editing_id is None
+        assert not screen._msg_widgets[101].has_class("editing")
+        assert composer.has_focus
+        assert composer.value == ""
+        # The shadow lasted exactly one press; Escape means "out" again.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.focused, ChatList)
+
+
+async def test_arming_a_reply_and_an_edit_cancel_each_other():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        await _own_newest_message(pilot)
+        await _edit_newest(pilot)
+        # Ctrl+U first: Up only picks messages from an empty composer, and edit
+        # mode fills it with the message being rewritten.
+        await pilot.press("ctrl+u")
+        await _arm_reply_to_newest(pilot)
+        screen = app.screen
+        assert screen._reply_to_id == 101
+        assert screen._editing_id is None
+        assert not screen._msg_widgets[101].has_class("editing")
+        # The message's own text left in the composer would have been sent.
+        assert screen.query_one("#composer", Composer).value == ""
+        await _edit_newest(pilot)
+        assert screen._editing_id == 101
+        assert screen._reply_to_id is None
+        assert not screen._msg_widgets[101].has_class("replying")
 
 
 async def test_typing_hint_shows_in_header_and_clears_on_message():

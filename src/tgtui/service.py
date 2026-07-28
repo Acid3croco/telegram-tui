@@ -258,6 +258,18 @@ class TelegramService:
         )
         return await self._to_item(message, allow_fetch=True)
 
+    async def edit(self, chat_id: int, message_id: int, text: str) -> MessageItem:
+        """message_id is a bare id, like reply_to — no resolution round trip.
+
+        Telegram refuses edits of other people's messages and of anything past
+        the per-chat time window; that error is left to surface, since only the
+        server knows which of the two applies.
+        """
+        message = await self.client.edit_message(
+            chat_id, message_id, text, parse_mode=None
+        )
+        return await self._to_item(message, allow_fetch=True)
+
     async def mark_read(self, chat_id: int) -> None:
         try:
             await self.client.send_read_acknowledge(chat_id)

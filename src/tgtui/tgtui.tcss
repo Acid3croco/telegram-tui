@@ -104,9 +104,9 @@
     margin-top: 1;
     width: 100%;
     height: auto;
-    /* The reply gutter is reserved on every message, blank until it is needed,
-       so arming a reply lights a column up instead of growing the message and
-       shoving the rest of the conversation down. */
+    /* The reply/edit gutter is reserved on every message, blank until it is
+       needed, so arming one lights a column up instead of growing the message
+       and shoving the rest of the conversation down. */
     border-left: blank;
 }
 
@@ -119,7 +119,7 @@
     color: $text;
 }
 
-/* Where the Up/Down cursor sits while you pick a message to answer. */
+/* Where the Up/Down cursor sits while you pick a message to answer or edit. */
 .msg.selected {
     background: $primary 25%;
 }
@@ -129,6 +129,13 @@
    message — hence a colour of its own rather than the selection tint. */
 .msg.replying {
     border-left: thick $accent;
+}
+
+/* The message the next Enter rewrites. It shares the reply gutter — anything
+   with a height of its own would shove the conversation down — but never the
+   colour: mistaking one mode for the other overwrites a message. */
+.msg.editing {
+    border-left: thick $warning;
 }
 
 /* -- Ctrl+K search palette ----------------------------------------------- */

@@ -52,11 +52,14 @@ tgtui
 | `Esc` | anywhere | back to the chat list |
 | `←` | empty composer | back to the chat list |
 | `→` | chat list | open the selected chat |
-| `↑` | empty composer | pick a message to reply to |
+| `↑` | empty composer | pick a message to reply to or edit |
 | `↑`/`↓` | picking a message | walk the conversation |
-| `→` | picking a message | reply to it — back to the composer, message outlined |
+| `→` | picking a message | reply to it — back to the composer, message marked |
+| `←` | picking your own message | edit it — composer pre-filled, message marked |
 | `Esc` | picking a message | back to the composer, nothing armed |
 | `Esc` | composer, reply armed | cancel the reply |
+| `Enter` | composer, edit armed | save the edit |
+| `Esc` | composer, edit armed | cancel the edit and clear the composer |
 | `PgUp`/`PgDn` | in a chat | scroll messages (focus stays in the composer) |
 | `Home`/`End` | empty composer | jump to the top (loads older) / bottom of the chat |
 | `Ctrl+K` | anywhere | search palette: jump to any chat, contact or @username |
@@ -71,8 +74,13 @@ recording or uploading, a hint appears above the composer and replaces the
 chat's preview in the sidebar.
 
 To answer a specific message, press `↑` on an empty composer, walk to it with
-`↑`/`↓` and press `→`. The message stays outlined while you type, so you can
+`↑`/`↓` and press `→`. The message stays marked while you type, so you can
 always see what your next `Enter` is answering.
+
+`←` on one of *your* messages edits it instead: the composer opens pre-filled
+with the current text, cursor at the end, and the message is marked in another
+colour until `Enter` saves the new version. Telegram only allows this on your
+own messages, and for most chats only within 48 hours.
 
 ## Security notes
 
