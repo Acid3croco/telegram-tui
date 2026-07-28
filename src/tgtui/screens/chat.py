@@ -121,10 +121,12 @@ def _render_header(item: MessageItem, boundary: int | None = None) -> Text:
 def _render_quote(item: MessageItem) -> Text:
     """The message a reply answers, shown directly above the reply itself.
 
-    Dim italic all through: this is context, not conversation, and it must not
-    compete with the reply's own header on the very next line. The original's
-    text is collapsed to a single logical line and cut short — a quoted essay
-    would otherwise bury the answer it belongs to.
+    The author keeps the colour it has everywhere else, so you can tell at a
+    glance whose message is being answered; only the weight drops to italic.
+    The quoted text stays dim: it is context, not conversation, and must not
+    compete with the reply's own header on the very next line. That text is
+    collapsed to a single logical line and cut short — a quoted essay would
+    otherwise bury the answer it belongs to.
     """
     if not item.quote_resolved:
         # Deleted, or too far back to reach from where the quote is being
@@ -135,8 +137,9 @@ def _render_quote(item: MessageItem) -> Text:
     if len(body) > QUOTE_PREVIEW_LEN:
         body = body[: QUOTE_PREVIEW_LEN - 1] + "…"
     # Plain Text again: the quoted author and text are Telegram-controlled.
+    author_style = "green italic" if item.reply_to_out else "cyan italic"
     return Text.assemble(
-        (item.reply_to_sender or "Unknown", "dim italic"),
+        (item.reply_to_sender or "Unknown", author_style),
         "\n",
         (body, "dim italic"),
     )
@@ -803,6 +806,7 @@ class ChatScreen(Screen):
         # reply header, so whatever is already there wins.
         item.reply_to_sender = item.reply_to_sender or original.sender
         item.reply_to_text = item.reply_to_text or original.text
+        item.reply_to_out = original.out
 
     def _resolve_quote_from_screen(self, item: MessageItem) -> None:
         """Quote resolution for the event path: cache-only, always.

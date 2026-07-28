@@ -826,6 +826,43 @@ def _assert_centred(screen, msg_id):
 _UPS_TO_THE_OFF_PAGE_QUOTE = ["up"] * 9
 
 
+def test_a_quoted_author_keeps_the_colour_it_has_everywhere_else():
+    """Only the weight drops. Stripping the colour too made every quote look
+    like it came from the same anonymous person."""
+    from tgtui.models import MessageItem
+    from tgtui.screens.chat import _render_quote
+
+    theirs = _render_quote(
+        MessageItem(
+            id=2,
+            chat_id=1,
+            sender="You",
+            text="ok",
+            date=None,
+            reply_to_id=1,
+            reply_to_sender="Alice",
+            reply_to_text="hello",
+        )
+    )
+    assert theirs.spans[0].style == "cyan italic"
+    assert theirs.spans[-1].style == "dim italic", "the quoted text stays back"
+
+    mine = _render_quote(
+        MessageItem(
+            id=2,
+            chat_id=1,
+            sender="Alice",
+            text="ok",
+            date=None,
+            reply_to_id=1,
+            reply_to_sender="You",
+            reply_to_text="hello",
+            reply_to_out=True,
+        )
+    )
+    assert mine.spans[0].style == "green italic"
+
+
 async def test_a_jump_flashes_the_message_it_landed_on():
     """The glow is asserted before yielding to the loop: `pilot.press` waits
     for every pending message, so going through it would only ever show the
