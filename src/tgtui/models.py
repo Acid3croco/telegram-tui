@@ -49,6 +49,9 @@ class MessageItem:
     reply_to_id: int | None = None
     reply_to_sender: str = ""
     reply_to_text: str = ""
+    # Whether the quoted original is one of ours, so the quote can keep the
+    # same green/cyan the message header uses for its author.
+    reply_to_out: bool = False
 
     @property
     def is_reply(self) -> bool:
