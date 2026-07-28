@@ -204,6 +204,12 @@ class MessagePane(VerticalScroll):
         Binding("left", "screen.edit_selection", "Edit", show=False),
         Binding("enter", "screen.jump_to_original", "Jump to original", show=False),
         Binding("escape", "screen.cancel_selection", "Back", show=False),
+        # A focused ScrollableContainer binds these to its own page_up/
+        # page_down, and a widget binding beats the screen's — so without
+        # these two, paging in selection mode scrolled the pane and left the
+        # cursor behind, which is the whole bug.
+        Binding("pageup", "screen.scroll_messages(-1)", "Page up", show=False),
+        Binding("pagedown", "screen.scroll_messages(1)", "Page down", show=False),
     ]
 
     class NearTop(Message):
@@ -1095,7 +1101,7 @@ class ChatScreen(Screen):
     def on_composer_select_messages(self, event: Composer.SelectMessages) -> None:
         if not self._msg_items:
             return
-        self._select_row((max(self._msg_items), MESSAGE_ROW))
+        self._select_row(self._entry_row())
         self.query_one("#messages", MessagePane).focus()
 
     def on_composer_disarm(self, event: Composer.Disarm) -> None:
@@ -1134,6 +1140,54 @@ class ChatScreen(Screen):
         if block is None:
             return None
         return block.quote if row[1] == QUOTE_ROW else block
+
+    def _visible_rows(self) -> list[tuple[int, str]]:
+        """The selection stops the reader can actually see, oldest first.
+
+        Geometry, not bookkeeping: a row counts when the widget drawing it
+        overlaps the pane's scroll window. Screen coordinates are what makes
+        that one comparison for both kinds of stop — a quote is nested inside
+        the block carrying it, so its `virtual_region` is measured against
+        that block rather than against the pane, while `region` is absolute
+        for both. A widget mounted moments ago has no region yet and simply
+        doesn't count; every caller has an answer for an empty list.
+        """
+        pane = self.query_one("#messages", MessagePane)
+        window = pane.scrollable_content_region
+        rows: list[tuple[int, str]] = []
+        for row in self._rows():
+            widget = self._row_widget(row)
+            if widget is None:
+                continue
+            region = widget.region
+            if region.height and region.y < window.bottom and region.bottom > window.y:
+                rows.append(row)
+        return rows
+
+    def _entry_row(self) -> tuple[int, str]:
+        """Where Up from the composer starts selecting.
+
+        The last row the reader can SEE, which after a page or two into the
+        past is emphatically not the newest message in the chat. Landing on
+        the newest one would scroll the conversation back to the present and
+        throw away the very paging that got them here.
+
+        Whole rows first: a row half off the bottom edge is one `_select_row`
+        would scroll into view, and entering selection mode has no business
+        moving the pane at all.
+        """
+        pane = self.query_one("#messages", MessagePane)
+        window = pane.scrollable_content_region
+        visible = self._visible_rows()
+        for row in reversed(visible):
+            region = self._row_widget(row).region
+            if window.y <= region.y and region.bottom <= window.bottom:
+                return row
+        if visible:
+            return visible[-1]
+        # No geometry yet (nothing laid out): the newest message is the only
+        # honest guess, and it is where the pane already sits.
+        return (max(self._msg_items), MESSAGE_ROW)
 
     def _select_row(self, row: tuple[int, str] | None) -> None:
         pane = self.query_one("#messages", MessagePane)
@@ -1198,6 +1252,32 @@ class ChatScreen(Screen):
         rows = self._rows()
         index = rows.index(self._selected_row) + delta
         self._select_row(rows[max(0, min(len(rows) - 1, index))])
+
+    def _page_selection(self, direction: int) -> None:
+        """PgUp/PgDn while a cursor exists: a page of ROWS, not of lines.
+
+        Scrolling the pane out from under the cursor is what stranded it —
+        the next Up or Down then yanked the view back to wherever it had been
+        left. So the cursor is what moves, and `_select_row` makes the pane
+        follow it.
+
+        The ends stay walls, and reaching one is the gesture that asks for
+        more history: that is what a scroll to the top or the bottom already
+        means, and PgUp on the oldest row must go on meaning it.
+        """
+        rows = self._rows()
+        index = rows.index(self._selected_row)
+        if direction < 0 and index == 0:
+            self.post_message(MessagePane.NearTop())
+            return
+        if direction > 0 and index == len(rows) - 1:
+            self.post_message(MessagePane.AtBottom())
+            return
+        # One row of overlap, for the same reason the scroll keeps 10% of the
+        # page: the row the eye was on is still there afterwards.
+        step = max(1, len(self._visible_rows()) - 1)
+        index = max(0, min(len(rows) - 1, index + direction * step))
+        self._select_row(rows[index])
 
     def action_reply_to_selection(self) -> None:
         """A quote row answers the message carrying it, exactly as its own row
@@ -1295,6 +1375,12 @@ class ChatScreen(Screen):
             container.scroll_home(animate=False)
 
     def action_scroll_messages(self, direction: int) -> None:
+        if self._selected_row is not None:
+            # The selection must never end up where the reader can't see it:
+            # with a cursor on screen, paging moves the cursor and the pane
+            # follows. Without one there is nothing to keep in view.
+            self._page_selection(direction)
+            return
         container = self.query_one("#messages", MessagePane)
         # 90% of a page, so the old top edge stays visible as the new bottom
         # (or vice versa) and the reader keeps their bearings.

@@ -980,6 +980,176 @@ async def test_an_ordinary_chat_never_asks_for_newer_messages():
         )
 
 
+# -- Paging with a selection cursor ---------------------------------------
+
+
+def _assert_on_screen(screen, msg_id):
+    """The message is inside the pane's scroll window.
+
+    Measured from the widget's own geometry against `scroll_y`, deliberately
+    not through the screen's own visibility helper — a test that asked the
+    code under test whether it was right would agree with any answer.
+    """
+    from tgtui.screens.chat import MessagePane
+
+    pane = screen.query_one("#messages", MessagePane)
+    block = screen._msg_widgets[msg_id].virtual_region
+    top = pane.scroll_y
+    bottom = top + pane.scrollable_content_region.height
+    assert block.y < bottom and block.bottom > top, (
+        f"message {msg_id} sits at {block.y}..{block.bottom}, window is {top}..{bottom}"
+    )
+
+
+async def test_pgup_moves_the_cursor_a_page_and_keeps_it_in_view():
+    """Paging used to move the pane and leave the cursor where it was, so the
+    next Up or Down teleported the view back to it."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        rows = screen._rows()
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_row == (60, "message")
+        before = rows.index(screen._selected_row)
+        await pilot.press("pageup")
+        await pilot.pause()
+        after = rows.index(screen._selected_row)
+        assert after < before - 1, "PgUp left the cursor behind"
+        _assert_on_screen(screen, screen._selected_id)
+        # And the very next Up walks on from there instead of jumping back.
+        await pilot.press("up")
+        await pilot.pause()
+        assert rows.index(screen._selected_row) == after - 1
+        _assert_on_screen(screen, screen._selected_id)
+
+
+async def test_pgdn_moves_the_cursor_a_page_and_keeps_it_in_view():
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        rows = screen._rows()
+        await pilot.press("up")
+        await pilot.press("pageup", "pageup")
+        await pilot.pause()
+        high = rows.index(screen._selected_row)
+        await pilot.press("pagedown")
+        await pilot.pause()
+        back = rows.index(screen._selected_row)
+        assert back > high + 1, "PgDn left the cursor behind"
+        _assert_on_screen(screen, screen._selected_id)
+
+
+async def test_paging_the_cursor_stops_at_both_ends():
+    """The oldest and newest rows are walls, exactly as Up and Down make them
+    — a page that ran off either end would wrap the conversation."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        # No more history in either direction, so hitting an end is a wall and
+        # nothing else: _at_live_edge already silences the bottom.
+        screen._history_exhausted.add(2)
+        rows = screen._rows()
+        await pilot.press("up")
+        await pilot.pause()
+        for _ in range(30):
+            await pilot.press("pageup")
+        await pilot.pause()
+        assert screen._selected_row == rows[0]
+        _assert_on_screen(screen, screen._selected_id)
+        for _ in range(30):
+            await pilot.press("pagedown")
+        await pilot.pause()
+        assert screen._selected_row == rows[-1]
+        _assert_on_screen(screen, screen._selected_id)
+
+
+async def _two_message_chat(pilot):
+    """Alice, plus one more message — a conversation far shorter than the
+    pane.
+
+    Nothing can scroll here, and that is the point: reaching an edge by
+    scrolling announces it too, so a chat that fits on screen is the only
+    place where the announcement can be pinned on the key press alone.
+    """
+    from tgtui.models import MessageItem
+    from tgtui.screens.chat import ChatScreen, MessagePane
+
+    await _open_first_chat(pilot)
+    screen = pilot.app.screen
+    screen.post_message(
+        ChatScreen.Incoming(
+            MessageItem(id=101, chat_id=1, sender="Alice", text="also", date=None)
+        )
+    )
+    await pilot.pause()
+    assert screen.query_one("#messages", MessagePane).max_scroll_y == 0
+    return screen
+
+
+async def test_pgup_on_the_oldest_row_still_asks_for_older_history():
+    """The walls are where the history requests come from, and paging with a
+    cursor no longer scrolls — so `scroll_y == 0` can't be what asks."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _two_message_chat(pilot)
+        await pilot.press("up", "up")  # 101, then 100 — the oldest row
+        await pilot.pause()
+        assert screen._selected_row == screen._rows()[0]
+        pages = len(app.service.history_calls)
+        await pilot.press("pageup")
+        for _ in range(3):
+            await pilot.pause()
+        assert len(app.service.history_calls) == pages + 1
+        assert (1, 50, 100, 0) in app.service.history_calls
+        assert set(screen._msg_items) == {99, 100, 101}
+
+
+async def test_pgdn_on_the_newest_row_still_asks_for_newer_history():
+    """The mirror. Only a jump into the past leaves anything newer to fetch,
+    hence the flag — see _load_newer."""
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        screen = await _two_message_chat(pilot)
+        screen._at_live_edge = False  # as a jump into the past would leave it
+        await pilot.press("up")  # 101 — the newest row
+        await pilot.pause()
+        assert screen._selected_row == screen._rows()[-1]
+        pages = len(app.service.history_calls)
+        await pilot.press("pagedown")
+        for _ in range(3):
+            await pilot.pause()
+        assert len(app.service.history_calls) == pages + 1
+        assert (1, 50, 101, -50) in app.service.history_calls
+
+
+async def test_up_after_paging_selects_a_message_that_is_on_screen():
+    """Without a cursor, PgUp is a plain scroll — and then Up must start
+    selecting where the reader is looking, not drag them back to the newest
+    message in the chat."""
+    from tgtui.screens.chat import MessagePane
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_bob(pilot)
+        screen = app.screen
+        pane = screen.query_one("#messages", MessagePane)
+        await pilot.press("pageup", "pageup")
+        await pilot.pause()
+        assert screen._selected_row is None
+        offset = pane.scroll_y
+        await pilot.press("up")
+        await pilot.pause()
+        assert screen._selected_id != max(screen._msg_items), (
+            "Up jumped to the newest message and scrolled the reader away"
+        )
+        _assert_on_screen(screen, screen._selected_id)
+        assert pane.scroll_y == offset, "entering selection moved the pane"
+
+
 async def test_typing_hint_shows_in_header_and_clears_on_message():
     from textual.widgets import Static
 
