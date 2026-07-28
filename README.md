@@ -53,14 +53,15 @@ tgtui
 | `←` | empty composer | back to the chat list |
 | `→` | chat list | open the selected chat |
 | `↑` | empty composer | pick a message to reply to or edit |
-| `↑`/`↓` | picking a message | walk the conversation |
+| `↑`/`↓` | picking a message | walk the conversation, quotes included |
 | `→` | picking a message | reply to it — back to the composer, message marked |
 | `←` | picking your own message | edit it — composer pre-filled, message marked |
+| `Enter` | picking a quote | jump to the message it quotes |
 | `Esc` | picking a message | back to the composer, nothing armed |
 | `Esc` | composer, reply armed | cancel the reply |
 | `Enter` | composer, edit armed | save the edit |
 | `Esc` | composer, edit armed | cancel the edit and clear the composer |
-| `PgUp`/`PgDn` | in a chat | scroll messages (focus stays in the composer) |
+| `PgUp`/`PgDn` | in a chat | scroll messages (at an edge, load older/newer) |
 | `Home`/`End` | empty composer | jump to the top (loads older) / bottom of the chat |
 | `Ctrl+K` | anywhere | search palette: jump to any chat, contact or @username |
 | `Tab` | anywhere | cycle focus |
@@ -81,6 +82,24 @@ always see what your next `Enter` is answering.
 with the current text, cursor at the end, and the message is marked in another
 colour until `Enter` saves the new version. Telegram only allows this on your
 own messages, and for most chats only within 48 hours.
+
+## Quoted replies
+
+A message that answers another shows the original directly above itself — the
+author and a couple of lines of the text, dimmed and in italics, with no gap
+between the two so they read as one block. If the original can't be reached,
+the quote says so rather than disappearing.
+
+The quote is a stop of its own when you walk the conversation with `↑`/`↓`,
+and `Enter` there jumps to the message being quoted: it lands in the middle of
+the pane, with context above and below, and glows for a second so you can see
+where you arrived. `→` and `←` on a quote act on the reply carrying it, just
+as they do on the reply's own line.
+
+If the original is further back than what's loaded, tgtui fetches a window of
+history around it. That leaves you in the middle of the conversation, so
+scrolling down loads newer messages just as scrolling up loads older ones —
+one page per scroll, in both directions, until you're back at the present.
 
 ## Security notes
 

@@ -110,17 +110,31 @@
     border-left: blank;
 }
 
-.msg-header, .msg-body {
+.msg-header, .msg-body, .msg-quote {
     width: 100%;
     height: auto;
+}
+
+/* The message a reply answers, drawn inside its reply's own block so the
+   margin above falls before the quote and nothing at all comes between the
+   quote and the answer: they read as the one unit they are. */
+.msg-quote {
+    color: $text-muted;
 }
 
 .msg.out {
     color: $text;
 }
 
-/* Where the Up/Down cursor sits while you pick a message to answer or edit. */
-.msg.selected {
+/* Where the Up/Down cursor sits while you pick a message to answer or edit.
+   A quote is a stop of its own, so the tint goes on the row rather than on
+   the block — highlighting the block would light both rows at once. */
+.msg.selected > .msg-header,
+.msg.selected > .msg-body {
+    background: $primary 25%;
+}
+
+.msg-quote.selected {
     background: $primary 25%;
 }
 
@@ -137,6 +151,10 @@
 .msg.editing {
     border-left: thick $warning;
 }
+
+/* The glow that marks where a jump landed has no rule here: it is an
+   animated `background-tint` (see FLASH_TINT in chat.py), which layers over
+   whatever the message already is instead of replacing it. */
 
 /* -- Ctrl+K search palette ----------------------------------------------- */
 
@@ -167,4 +185,16 @@ ChatSearchScreen {
 
 #composer {
     dock: bottom;
+}
+
+/* Where a jump landed. The colour arrives with no transition in scope and
+   leaves with one, which is what makes it a flash rather than a pulse —
+   Textual reads `transition` from the styles in force after the change, so
+   the two halves have to be two rules. */
+.msg.flash-in {
+    background: #ffc43c 55%;
+}
+
+.msg.flash-out {
+    transition: background 1000ms;
 }

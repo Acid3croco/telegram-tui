@@ -40,3 +40,20 @@ class MessageItem:
     chat_title: str = ""
     edited: bool = False
     read: bool = False  # outgoing only: True once the peer has seen it
+    # The message this one answers. `reply_to_id` is set the moment Telegram
+    # says this is a reply; the author and the text are filled in separately,
+    # since resolving the original may cost a request and the event path is
+    # never allowed to spend one. Both staying empty is a real state — the
+    # original is gone or out of reach — and the UI says so rather than
+    # pretending the message is not a reply at all.
+    reply_to_id: int | None = None
+    reply_to_sender: str = ""
+    reply_to_text: str = ""
+
+    @property
+    def is_reply(self) -> bool:
+        return self.reply_to_id is not None
+
+    @property
+    def quote_resolved(self) -> bool:
+        return bool(self.reply_to_sender or self.reply_to_text)

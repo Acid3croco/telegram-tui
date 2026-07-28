@@ -13,6 +13,7 @@ import asyncio
 import fcntl
 import logging
 import platform
+from dataclasses import replace
 from collections.abc import Callable
 
 from telethon import TelegramClient, events, utils
@@ -236,17 +237,52 @@ class TelegramService:
         return items
 
     async def fetch_history(
-        self, chat_id: int, limit: int = 50, offset_id: int = 0
+        self, chat_id: int, limit: int = 50, offset_id: int = 0, add_offset: int = 0
     ) -> list[MessageItem]:
-        """Newest `limit` messages, or — with offset_id — the `limit`
-        messages older than that id (for scroll-up backfill)."""
+        """A page of history, oldest first.
+
+        History is a newest-first list; `offset_id` starts the page just after
+        that message and `add_offset` then slides the start deeper into the
+        past — so a NEGATIVE `add_offset` walks back towards the present.
+        That one knob covers all three directions the UI needs:
+
+        - newest page:  offset_id=0
+        - older page:   offset_id=<oldest on screen>
+        - newer page:   offset_id=<newest on screen>, add_offset=-limit
+        - around an id: offset_id=<target>, add_offset=-limit // 2
+
+        The last two include the offset message itself; the UI dedups by id.
+        """
         messages: list[MessageItem] = []
         async for message in self.client.iter_messages(
-            chat_id, limit=limit, offset_id=offset_id
+            chat_id, limit=limit, offset_id=offset_id, add_offset=add_offset
         ):
             messages.append(await self._to_item(message, allow_fetch=True))
         messages.reverse()  # iter_messages yields newest first
         return messages
+
+    async def fetch_messages(
+        self, chat_id: int, ids: list[int]
+    ) -> dict[int, MessageItem]:
+        """The named messages, by id — ONE request for the whole list.
+
+        `get_messages(ids=[...])` batches server-side, so resolving the
+        originals quoted by a whole page of replies costs a single RPC, not
+        one per reply. Batch contexts only (opening a chat, a jump); the event
+        path resolves quotes from what is already on screen or not at all.
+
+        Telegram puts `None` in place of a message it will not return, so the
+        result is a mapping of what actually came back rather than a list.
+        """
+        if not ids:
+            return {}
+        messages = await self.client.get_messages(chat_id, ids=ids)
+        found: dict[int, MessageItem] = {}
+        for message in messages:
+            if message is None or isinstance(message, tl.MessageEmpty):
+                continue  # deleted, or in a chat we may not read
+            found[message.id] = await self._to_item(message, allow_fetch=True)
+        return found
 
     async def send(
         self, chat_id: int, text: str, reply_to: int | None = None
@@ -256,7 +292,14 @@ class TelegramService:
         message = await self.client.send_message(
             chat_id, text, parse_mode=None, reply_to=reply_to
         )
-        return await self._to_item(message, allow_fetch=True)
+        item = await self._to_item(message, allow_fetch=True)
+        if reply_to is not None and item.reply_to_id is None:
+            # Telegram answers a send with a short update that carries no reply
+            # header, so the message we just built looks like it answers
+            # nothing and would render without its quote until the chat is
+            # reloaded. We asked for the target, so we already know it.
+            item = replace(item, reply_to_id=reply_to)
+        return item
 
     async def edit(self, chat_id: int, message_id: int, text: str) -> MessageItem:
         """message_id is a bare id, like reply_to — no resolution round trip.
@@ -356,6 +399,7 @@ class TelegramService:
         text = message.message or ""
         if not text and message.media:
             text = "[media — not supported yet]"
+        reply_to_sender, reply_to_text = self._reply_preview(message)
         return MessageItem(
             id=message.id,
             chat_id=chat_id,
@@ -366,7 +410,32 @@ class TelegramService:
             chat_title=chat_title,
             edited=message.edit_date is not None,
             read=bool(message.out) and message.id <= self._read_outbox.get(chat_id, 0),
+            # None unless this really answers a message: `reply_to` also
+            # carries story replies, and Telethon's property already filters
+            # those out for us.
+            reply_to_id=message.reply_to_msg_id,
+            reply_to_sender=reply_to_sender,
+            reply_to_text=reply_to_text,
         )
+
+    def _reply_preview(self, message) -> tuple[str, str]:
+        """Whatever the reply header already tells us about the original.
+
+        This is the only free source of quote text: `get_reply_message()` is
+        an RPC and the event path may not spend one. Telethon keeps no message
+        database either, so anything not answered here is left to the screen,
+        which looks at the messages it already holds before paying for a
+        single batched lookup.
+
+        `quote_text` is present when the sender quoted an excerpt rather than
+        the whole message — then it IS what Telegram itself shows, so it wins.
+        """
+        header = message.reply_to
+        if not isinstance(header, tl.MessageReplyHeader):
+            return "", ""
+        sender = message.reply_to_sender  # set for cross-chat replies only
+        name = utils.get_display_name(sender) if sender is not None else ""
+        return name or "", header.quote_text or ""
 
     async def _handle_new_message(self, event) -> None:
         if self.on_message is None:
