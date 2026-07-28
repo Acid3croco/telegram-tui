@@ -52,7 +52,7 @@ tgtui
 | `Esc` | anywhere | back to the chat list |
 | `←` | empty composer | back to the chat list |
 | `→` | chat list | open the selected chat |
-| `↑` | empty composer | pick a message to reply to or edit |
+| `↑` | empty composer | pick a message to reply to or edit (starts on screen) |
 | `↑`/`↓` | picking a message | walk the conversation, quotes included |
 | `→` | picking a message | reply to it — back to the composer, message marked |
 | `←` | picking your own message | edit it — composer pre-filled, message marked |
@@ -62,6 +62,7 @@ tgtui
 | `Enter` | composer, edit armed | save the edit |
 | `Esc` | composer, edit armed | cancel the edit and clear the composer |
 | `PgUp`/`PgDn` | in a chat | scroll messages (at an edge, load older/newer) |
+| `PgUp`/`PgDn` | picking a message | move the cursor a page (at an end, load older/newer) |
 | `Home`/`End` | empty composer | jump to the top (loads older) / bottom of the chat |
 | `Ctrl+K` | anywhere | search palette: jump to any chat, contact or @username |
 | `Tab` | anywhere | cycle focus |
@@ -75,7 +76,10 @@ recording or uploading, a hint appears above the composer and replaces the
 chat's preview in the sidebar.
 
 To answer a specific message, press `↑` on an empty composer, walk to it with
-`↑`/`↓` and press `→`. The message stays marked while you type, so you can
+`↑`/`↓` and press `→`. `↑` starts on the last message you can actually see, so
+paging into the past first and then pressing `↑` picks up where you are looking
+rather than snapping back to the present; `PgUp`/`PgDn` then move the cursor by
+a page at a time, keeping it on screen. The message stays marked while you type, so you can
 always see what your next `Enter` is answering.
 
 `←` on one of *your* messages edits it instead: the composer opens pre-filled
