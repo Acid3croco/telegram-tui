@@ -25,9 +25,10 @@ from ..models import ChatItem, MessageItem, PeerStatus
 SIDEBAR_PREVIEW_LEN = 34
 
 # Marks on a MessageBlock: where the Up/Down cursor sits, and which message
-# the next Enter will answer. Styled in tgtui.tcss.
+# the next Enter will answer or rewrite. Styled in tgtui.tcss.
 SELECTED_CLASS = "selected"
 REPLYING_CLASS = "replying"
+EDITING_CLASS = "editing"
 
 
 def _relative_time(when: datetime) -> str:
@@ -137,6 +138,7 @@ class MessagePane(VerticalScroll):
         Binding("up", "screen.move_selection(-1)", "Older", show=False),
         Binding("down", "screen.move_selection(1)", "Newer", show=False),
         Binding("right", "screen.reply_to_selection", "Reply", show=False),
+        Binding("left", "screen.edit_selection", "Edit", show=False),
         Binding("escape", "screen.cancel_selection", "Back", show=False),
     ]
 
@@ -161,7 +163,7 @@ class MessagePane(VerticalScroll):
 class Composer(Input):
     """The message input. When empty, navigation keys act on the chat
     instead of the (nonexistent) text: Left returns to the chat list,
-    Up starts picking a message to reply to, Home/End jump to the
+    Up starts picking a message to answer or edit, Home/End jump to the
     top/bottom of the conversation."""
 
     BINDINGS = [
@@ -179,9 +181,9 @@ class Composer(Input):
         # keystroke would silently replace all of it.
         super().__init__(select_on_focus=False, **kwargs)
         # Set by the screen. Escape is already the screen-wide "back to the
-        # chat list" key; cancelling a reply has to shadow it, but only for as
-        # long as there is a reply to cancel.
-        self.reply_armed = False
+        # chat list" key; cancelling a reply or an edit has to shadow it, but
+        # only for as long as there is one of them to cancel.
+        self.armed = False
 
     class FocusSidebar(Message):
         pass
@@ -194,14 +196,14 @@ class Composer(Input):
     class SelectMessages(Message):
         pass
 
-    class DisarmReply(Message):
+    class Disarm(Message):
         pass
 
     async def _on_key(self, event: events.Key) -> None:
-        if event.key == "escape" and self.reply_armed:
+        if event.key == "escape" and self.armed:
             event.stop()
             event.prevent_default()
-            self.post_message(self.DisarmReply())
+            self.post_message(self.Disarm())
             return
         if not self.value and event.key in ("left", "up", "home", "end"):
             event.stop()
@@ -274,10 +276,12 @@ class ChatScreen(Screen):
         self._statuses: dict[int, PeerStatus] = {}
         # Id of the newest outgoing message the peer has seen (✓✓ position).
         self._boundary: int | None = None
-        # Message-selection cursor (None = not selecting) and the message the
-        # next Enter will answer (None = a plain message).
+        # Message-selection cursor (None = not selecting), the message the next
+        # Enter will answer and the one it will rewrite (None = a plain new
+        # message). The last two are mutually exclusive.
         self._selected_id: int | None = None
         self._reply_to_id: int | None = None
+        self._editing_id: int | None = None
         self._backfilling = False
         self._history_exhausted: set[int] = set()  # chats with no older msgs
 
@@ -424,10 +428,11 @@ class ChatScreen(Screen):
     async def _load_history(self, chat_id: int) -> None:
         container = self.query_one("#messages", VerticalScroll)
         await container.remove_children()
-        # Both point at widgets of the chat being left; an armed reply carried
-        # across would answer a message id that belongs to another chat.
+        # All three point at widgets of the chat being left; an armed reply or
+        # edit carried across would hit a message id from another chat.
         self._select_message(None)
         self._arm_reply(None)
+        self._cancel_edit()
         self._msg_widgets.clear()
         self._msg_items.clear()
         self._boundary = None
@@ -674,6 +679,13 @@ class ChatScreen(Screen):
             self.notify("Select a chat first (Esc, then Enter on a chat).")
             return
         event.input.value = ""
+        if self._editing_id is not None:
+            message_id = self._editing_id
+            self._arm_edit(None)
+            self.run_worker(
+                self._edit(self.current_chat_id, message_id, text), group="edit"
+            )
+            return
         reply_to = self._reply_to_id
         self._arm_reply(None)
         self.run_worker(self._send(self.current_chat_id, text, reply_to), group="send")
@@ -706,13 +718,40 @@ class ChatScreen(Screen):
         if chat is not None:
             self._update_preview(chat, item)
 
+    async def _edit(self, chat_id: int, message_id: int, text: str) -> None:
+        try:
+            item = await self.app.service.edit(chat_id, message_id, text)
+        except FloodWaitError as exc:
+            self.notify(
+                f"Rate limited — wait {exc.seconds}s before editing.",
+                severity="warning",
+            )
+            self._restore_edit(chat_id, message_id, text)
+            return
+        except Exception as exc:
+            self.notify(f"Edit failed: {exc}", severity="error", markup=False)
+            self._restore_edit(chat_id, message_id, text)
+            return
+        # Telegram sends no edit update for your own edit — the new text comes
+        # back in the response, so feed it through the one repaint path.
+        self.post_message(self.Edited(item))
+
+    def _restore_edit(self, chat_id: int, message_id: int, text: str) -> None:
+        """A failed edit stays armed, mark and all, so the retry rewrites the
+        message instead of posting it afresh — unless the user has moved on to
+        another chat, where that id means nothing."""
+        if chat_id != self.current_chat_id:
+            return
+        self._restore_composer(text)
+        self._arm_edit(message_id)
+
     def _restore_composer(self, text: str) -> None:
         composer = self.query_one("#composer", Input)
         if not composer.value:  # don't clobber text typed since the failure
             composer.value = text
             composer.cursor_position = len(text)
 
-    # -- Selecting a message to reply to -------------------------------------
+    # -- Selecting a message to reply to or edit ------------------------------
 
     def on_composer_select_messages(self, event: Composer.SelectMessages) -> None:
         if not self._msg_items:
@@ -720,7 +759,8 @@ class ChatScreen(Screen):
         self._select_message(max(self._msg_items))
         self.query_one("#messages", MessagePane).focus()
 
-    def on_composer_disarm_reply(self, event: Composer.DisarmReply) -> None:
+    def on_composer_disarm(self, event: Composer.Disarm) -> None:
+        self._cancel_edit()
         self._arm_reply(None)
 
     def _select_message(self, msg_id: int | None) -> None:
@@ -735,16 +775,44 @@ class ChatScreen(Screen):
             pane.scroll_to_widget(widget, animate=False)
 
     def _arm_reply(self, msg_id: int | None) -> None:
-        """The border on the target is the only thing telling the user that
+        """The mark on the target is the only thing telling the user that
         their next Enter answers a message instead of starting a new one."""
         previous = self._msg_widgets.get(self._reply_to_id)
         if previous is not None:
             previous.remove_class(REPLYING_CLASS)
         self._reply_to_id = msg_id
-        self.query_one("#composer", Composer).reply_armed = msg_id is not None
         widget = self._msg_widgets.get(msg_id)
         if widget is not None:
             widget.add_class(REPLYING_CLASS)
+        self._sync_armed()
+
+    def _arm_edit(self, msg_id: int | None) -> None:
+        """Same reserved gutter as a reply in a colour of its own: rewriting a
+        message and answering it are very different promises, and the composer
+        looks identical in both."""
+        previous = self._msg_widgets.get(self._editing_id)
+        if previous is not None:
+            previous.remove_class(EDITING_CLASS)
+        self._editing_id = msg_id
+        widget = self._msg_widgets.get(msg_id)
+        if widget is not None:
+            widget.add_class(EDITING_CLASS)
+        self._sync_armed()
+
+    def _cancel_edit(self) -> None:
+        """Leaving edit mode takes the composer's contents with it: they are
+        the message's own text, not something the user typed to send."""
+        if self._editing_id is None:
+            return
+        self._arm_edit(None)
+        self.query_one("#composer", Composer).value = ""
+
+    def _sync_armed(self) -> None:
+        """One flag for both modes, recomputed rather than toggled — whichever
+        order they are armed and cleared in, Escape shadows the chat-list
+        binding exactly while something is live."""
+        composer = self.query_one("#composer", Composer)
+        composer.armed = self._reply_to_id is not None or self._editing_id is not None
 
     def action_move_selection(self, delta: int) -> None:
         """Walk the conversation, oldest and newest being walls rather than
@@ -762,9 +830,26 @@ class ChatScreen(Screen):
     def action_reply_to_selection(self) -> None:
         if self._selected_id is None:
             return
+        self._cancel_edit()  # answering and rewriting can't both be armed
         self._arm_reply(self._selected_id)
         self._select_message(None)
         self.query_one("#composer", Composer).focus()
+
+    def action_edit_selection(self) -> None:
+        """Telegram only lets you rewrite your own messages, so on anyone
+        else's the key stays inert rather than arming something the send would
+        reject."""
+        item = self._msg_items.get(self._selected_id)
+        if item is None or not item.out:
+            return
+        self._arm_reply(None)
+        self._arm_edit(item.id)
+        self._select_message(None)
+        composer = self.query_one("#composer", Composer)
+        composer.value = item.text
+        composer.focus()
+        # After the value, and after the focus: both move the cursor.
+        composer.cursor_position = len(item.text)
 
     def action_cancel_selection(self) -> None:
         if self._selected_id is None:
