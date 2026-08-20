@@ -185,6 +185,9 @@ ChatSearchScreen {
 
 #composer {
     dock: bottom;
+    /* Composer sets `height` to its row count; keep border and padding out
+       of that number. */
+    box-sizing: content-box;
 }
 
 /* Where a jump landed. The colour arrives with no transition in scope and
