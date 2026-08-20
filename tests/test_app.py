@@ -263,7 +263,7 @@ async def test_left_with_text_stays_in_composer():
         await pilot.press("left")
         await pilot.pause()
         assert isinstance(app.focused, Composer)
-        assert app.focused.value == "hi"
+        assert app.focused.text == "hi"
 
 
 async def test_word_delete_keys_delete_the_word_behind_the_cursor():
@@ -277,11 +277,11 @@ async def test_word_delete_keys_delete_the_word_behind_the_cursor():
         async with app.run_test() as pilot:
             await _open_first_chat(pilot)
             composer = app.screen.query_one("#composer", Composer)
-            composer.value = "alpha beta gamma"
-            composer.cursor_position = len(composer.value)
+            composer.text = "alpha beta gamma"
+            composer.move_cursor(composer.document.end)
             await pilot.press(key)
             await pilot.pause()
-            assert composer.value == "alpha beta ", f"{key} deleted the wrong side"
+            assert composer.text == "alpha beta ", f"{key} deleted the wrong side"
 
 
 async def test_half_typed_message_survives_a_trip_to_the_sidebar():
@@ -294,7 +294,7 @@ async def test_half_typed_message_survives_a_trip_to_the_sidebar():
         await _open_first_chat(pilot)
         await pilot.press("s", "a", "l", "u", "t")
         composer = app.screen.query_one("#composer", Composer)
-        assert composer.value == "salut"
+        assert composer.text == "salut"
         await pilot.press("escape")  # back to the chat list
         await pilot.pause()
         await pilot.press("enter")  # reopen the same chat
@@ -302,7 +302,7 @@ async def test_half_typed_message_survives_a_trip_to_the_sidebar():
         assert composer.has_focus
         await pilot.press("!")
         await pilot.pause()
-        assert composer.value == "salut!", "focus wiped the half-typed message"
+        assert composer.text == "salut!", "focus wiped the half-typed message"
 
 
 async def test_home_end_in_empty_composer_scroll_chat():
@@ -320,7 +320,7 @@ async def test_home_end_in_empty_composer_scroll_chat():
         # With text present, home/end edit instead of scrolling.
         await pilot.press("h", "i", "home")
         await pilot.pause()
-        assert app.focused.cursor_position == 0
+        assert app.focused.cursor_location == (0, 0)
 
 
 async def test_pgup_pgdn_scroll_without_stealing_focus():
@@ -454,7 +454,7 @@ async def test_up_with_text_leaves_the_composer_alone():
         await pilot.press("h", "i", "up")
         await pilot.pause()
         assert isinstance(app.focused, Composer)
-        assert app.focused.value == "hi"
+        assert app.focused.text == "hi"
         assert app.screen._selected_id is None
 
 
@@ -614,8 +614,8 @@ async def test_left_on_your_own_message_opens_it_for_editing():
         # Cursor at the end: the point of editing is to fix the tail.
         composer = screen.query_one("#composer", Composer)
         assert composer.has_focus
-        assert composer.value == "typo heer"
-        assert composer.cursor_position == len("typo heer")
+        assert composer.text == "typo heer"
+        assert composer.cursor_location == composer.document.end
         # The cursor is gone, the gutter mark stays — that's the armed state.
         assert screen._selected_id is None
 
@@ -633,7 +633,7 @@ async def test_left_on_someone_elses_message_does_nothing():
         assert not screen._msg_widgets[100].has_class("editing")
         assert screen._selected_id == 100  # selection stays put
         assert isinstance(app.focused, MessagePane)
-        assert screen.query_one("#composer", Composer).value == ""
+        assert screen.query_one("#composer", Composer).text == ""
 
 
 async def test_enter_submits_the_edit_and_leaves_edit_mode():
@@ -669,7 +669,7 @@ async def test_escape_while_editing_clears_the_composer_and_stays_in_it():
         assert screen._editing_id is None
         assert not screen._msg_widgets[101].has_class("editing")
         assert composer.has_focus
-        assert composer.value == ""
+        assert composer.text == ""
         # The shadow lasted exactly one press; Escape means "out" again.
         await pilot.press("escape")
         await pilot.pause()
@@ -693,7 +693,7 @@ async def test_arming_a_reply_and_an_edit_cancel_each_other():
         assert screen._editing_id is None
         assert not screen._msg_widgets[101].has_class("editing")
         # The message's own text left in the composer would have been sent.
-        assert screen.query_one("#composer", Composer).value == ""
+        assert screen.query_one("#composer", Composer).text == ""
         await _edit_newest(pilot)
         assert screen._editing_id == 101
         assert screen._reply_to_id is None
@@ -1294,3 +1294,86 @@ def test_config_roundtrip(tmp_path, monkeypatch):
         "api_hash": "abcdef0123456789abcdef0123456789",
     }
     assert oct(paths.config_file().stat().st_mode & 0o777) == "0o600"
+
+
+async def test_ctrl_j_breaks_the_line_and_enter_sends_it_all():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        await pilot.press("a", "ctrl+j", "b")
+        await pilot.pause()
+        assert composer.text == "a\nb"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert composer.text == "", "Enter did not send"
+        assert app.service.sent[-1][1] == "a\nb"
+
+
+async def test_composer_grows_with_its_lines_up_to_seven():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        assert composer.scrollable_content_region.height == 1
+        for _ in range(3):
+            await pilot.press("x", "ctrl+j")
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 4
+        for _ in range(10):
+            await pilot.press("x", "ctrl+j")
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 7
+        # A single long line that wraps counts as the rows it occupies.
+        composer.clear()
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 1
+        composer.set_text("y" * (composer.wrap_width * 2 + 1))
+        await pilot.pause()
+        assert composer.scrollable_content_region.height == 3
+
+
+async def test_cursor_rests_on_the_fourth_row_while_scrolling_a_long_draft():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test() as pilot:
+        await _open_first_chat(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        composer.set_text("\n".join(str(i) for i in range(20)))
+        await pilot.pause()
+        # At the bottom: the last rows stay put, the cursor is on the last one.
+        assert composer.scroll_offset.y == 13
+        composer.move_cursor((10, 0))
+        await pilot.pause()
+        assert composer.scroll_offset.y == 7, "cursor should sit 3 rows below the top"
+        composer.move_cursor((9, 0))
+        await pilot.pause()
+        assert composer.scroll_offset.y == 6
+        composer.move_cursor((1, 0))
+        await pilot.pause()
+        assert composer.scroll_offset.y == 0, "near the top the draft stops scrolling"
+
+
+async def test_composer_refits_when_the_terminal_narrows():
+    from tgtui.screens.chat import Composer
+
+    app = _chat_host()
+    async with app.run_test(size=(100, 24)) as pilot:
+        await _open_first_chat(pilot)
+        composer = app.screen.query_one("#composer", Composer)
+        composer.set_text("z" * 120)
+        await pilot.pause()
+        before = composer.scrollable_content_region.height
+        await pilot.resize_terminal(55, 24)
+        await pilot.pause()
+        await pilot.pause()
+        assert composer.scrollable_content_region.height > before
+        assert (
+            composer.scrollable_content_region.height
+            == composer.wrapped_document.height
+        )
